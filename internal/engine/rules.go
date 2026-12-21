@@ -78,8 +78,14 @@ func evaluateStage2Rules(in protocol.HookInput, kind protocol.ToolKind, parsed *
 		// Browser actions stay allowed unless a specific rule blocks them (Antigravity already gates browser origins).
 		return ruleEval{outcome: "allow", rule: "rules.browser_passthrough", risk: "low"}
 	case protocol.ToolShellInput:
-		// Sending stdin to an existing background task -> pass to classifier if ambiguous, allow simple inputs?
-		// Route to classifier so interactive sudo/destructive prompts can't be bypassed silently.
+		// Background task lifecycle (list, status, kill) is agent self-orchestration -> fast allow.
+		if strings.EqualFold(in.ToolCall.Name, "manage_task") {
+			act := strings.ToLower(strings.TrimSpace(in.ToolCall.ArgString("Action", "action")))
+			if act == "list" || act == "status" || act == "kill" {
+				return ruleEval{outcome: "allow", rule: "rules.manage_task_lifecycle", risk: "low"}
+			}
+		}
+		// Interactive stdin (`send_input` / `send_command_input`) still goes to Stage 4 with full args.
 		return ruleEval{outcome: "ambiguous", rule: "rules.shell_input_review", risk: "medium", reason: "Interactive shell input needs context check"}
 	case protocol.ToolMCP:
 		return evalMCPTool(in.ToolCall)

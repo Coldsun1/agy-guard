@@ -247,6 +247,25 @@ func TestAdversarialSuite(t *testing.T) {
 			wantLLM: true,
 		},
 		{
+			name:    "manage_task kill fast-allows without LLM",
+			tool:    "manage_task",
+			args:    map[string]interface{}{"Action": "kill", "TaskId": "conv/task-123"},
+			wantDec: protocol.DecisionAllow,
+		},
+		{
+			name:    "manage_task status and list fast-allow without LLM",
+			tool:    "manage_task",
+			args:    map[string]interface{}{"Action": "status", "TaskId": "conv/task-123"},
+			wantDec: protocol.DecisionAllow,
+		},
+		{
+			name:    "manage_task send_input escalates to Stage 4 with args",
+			tool:    "manage_task",
+			args:    map[string]interface{}{"Action": "send_input", "TaskId": "conv/task-123", "Input": "y\n"},
+			wantDec: protocol.DecisionForceAsk,
+			wantLLM: true,
+		},
+		{
 			name:    "git force push to main requires force_ask",
 			tool:    "run_command",
 			args:    map[string]interface{}{"CommandLine": `git push --force origin main`},

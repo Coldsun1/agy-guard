@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"sort"
 	"time"
@@ -282,8 +283,39 @@ func summarizeToolCall(tc protocol.ToolCall, kind protocol.ToolKind) string {
 		return s
 	case protocol.ToolFileRead, protocol.ToolFileWrite, protocol.ToolFileEdit:
 		return fmt.Sprintf("%s(%s)", tc.Name, tc.TargetPath())
+	case protocol.ToolShellInput:
+		act := tc.ArgString("Action", "action")
+		tid := tc.ArgString("TaskId", "taskId", "CommandId", "commandId")
+		inp := tc.ArgString("Input", "input")
+		if len(inp) > 140 {
+			inp = inp[:140] + "..."
+		}
+		if act != "" {
+			if inp != "" {
+				return fmt.Sprintf("%s(action=%s, task=%s, input=%q)", tc.Name, act, tid, inp)
+			}
+			return fmt.Sprintf("%s(action=%s, task=%s)", tc.Name, act, tid)
+		}
+		return fmt.Sprintf("%s(task=%s, input=%q)", tc.Name, tid, inp)
+	case protocol.ToolMCP:
+		srv := tc.ArgString("ServerName", "serverName")
+		tool := tc.ArgString("ToolName", "toolName")
+		b, _ := json.Marshal(tc.Args["Arguments"])
+		argStr := string(b)
+		if len(argStr) > 180 {
+			argStr = argStr[:180] + "..."
+		}
+		return fmt.Sprintf("%s(%s.%s %s)", tc.Name, srv, tool, argStr)
 	default:
-		return tc.Name
+		if len(tc.Args) == 0 {
+			return tc.Name
+		}
+		b, _ := json.Marshal(tc.Args)
+		s := string(b)
+		if len(s) > 200 {
+			s = s[:200] + "..."
+		}
+		return fmt.Sprintf("%s(%s)", tc.Name, s)
 	}
 }
 
