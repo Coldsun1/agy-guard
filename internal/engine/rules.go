@@ -111,6 +111,11 @@ func evalFileTool(in protocol.HookInput, kind protocol.ToolKind, pol *config.Pol
 	isWrite := kind == protocol.ToolFileWrite || kind == protocol.ToolFileEdit
 
 	switch zone {
+	case pathzone.ZoneMetaProtected:
+		if !isWrite {
+			return ruleEval{outcome: "allow", rule: "rules.file_meta_readonly", risk: "low", pathZone: string(zone)}
+		}
+		return ruleEval{outcome: "force_ask", rule: "rules.file_meta_write", risk: "critical", pathZone: string(zone), reason: fmt.Sprintf("Modifying protected path requires approval: %s", norm)}
 	case pathzone.ZoneWorkspace, pathzone.ZoneTemp, pathzone.ZoneTrustedRW:
 		return ruleEval{outcome: "allow", rule: "rules.file_trusted_zone", risk: "low", pathZone: string(zone)}
 	case pathzone.ZoneTrustedRO:

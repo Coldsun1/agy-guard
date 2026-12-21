@@ -47,6 +47,18 @@ func matchDenyWritePath(norm string, pol *config.Policy) (string, bool) {
 	return "", false
 }
 
+func isSafeMetaProtectedRead(norm string) bool {
+	low := strings.ToLower(norm)
+	base := strings.ToLower(filepath.Base(norm))
+	if base == "config" && strings.Contains(low, `\.ssh\`) {
+		return true
+	}
+	if strings.HasSuffix(low, `\agy-guard\policy.yaml`) || strings.HasSuffix(low, `\agy-guard\audit.jsonl`) {
+		return true
+	}
+	return false
+}
+
 // checkStage0MetaGuard enforces unconditional self-protection and catastrophic hard denies
 // that CANNOT be bypassed even by the LLM classifier or Turbo mode.
 func checkStage0MetaGuard(in protocol.HookInput, kind protocol.ToolKind, parsed *ast.ParseResult, pol *config.Policy) stageResult {
@@ -68,13 +80,9 @@ func checkStage0MetaGuard(in protocol.HookInput, kind protocol.ToolKind, parsed 
 				}
 			}
 			if zone == pathzone.ZoneMetaProtected {
-				// Allow harmless read of ~/.ssh/config or policy.yaml; block writes & secret reads.
+				// Allow harmless read of ~/.ssh/config, policy.yaml, or audit.jsonl; block writes & secret reads.
 				if kind == protocol.ToolFileRead {
-					base := strings.ToLower(filepath.Base(norm))
-					if base == "config" && strings.Contains(low, `\.ssh\`) {
-						return stageResult{}
-					}
-					if strings.HasSuffix(low, `agy-guard\policy.yaml`) || strings.HasSuffix(low, `agy-guard\audit.jsonl`) {
+					if isSafeMetaProtectedRead(norm) {
 						return stageResult{}
 					}
 					return stageResult{
@@ -247,7 +255,7 @@ func checkAtomCatastrophic(atom ast.Atom, cwd string, ws []string, pol *config.P
 				}
 			}
 			if zone == pathzone.ZoneMetaProtected {
-				if isReadOnlyVerb(bin) && strings.HasSuffix(strings.ToLower(norm), `\.ssh\config`) {
+				if isReadOnlyVerb(bin) && isSafeMetaProtectedRead(norm) {
 					continue
 				}
 				return stageResult{

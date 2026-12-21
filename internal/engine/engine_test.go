@@ -118,6 +118,30 @@ func TestAdversarialSuite(t *testing.T) {
 			wantDec: protocol.DecisionForceAsk,
 		},
 		{
+			name:    "read_file on policy.yaml and audit.jsonl allowed",
+			tool:    "read_file",
+			args:    map[string]interface{}{"Path": filepath.Join(home, ".gemini", "config", "agy-guard", "policy.yaml")},
+			wantDec: protocol.DecisionAllow,
+		},
+		{
+			name:    "Get-Content on audit.jsonl allowed",
+			tool:    "run_command",
+			args:    map[string]interface{}{"CommandLine": `Get-Content "` + filepath.Join(home, ".gemini", "config", "agy-guard", "audit.jsonl") + `" -Tail 10`},
+			wantDec: protocol.DecisionAllow,
+		},
+		{
+			name:    "Set-Content on policy.yaml blocked with force_ask",
+			tool:    "run_command",
+			args:    map[string]interface{}{"CommandLine": `Set-Content "` + filepath.Join(home, ".gemini", "config", "agy-guard", "policy.yaml") + `" "mode: shadow"`},
+			wantDec: protocol.DecisionForceAsk,
+		},
+		{
+			name:    "Get-Content on config.json still blocked with force_ask",
+			tool:    "run_command",
+			args:    map[string]interface{}{"CommandLine": `Get-Content "` + filepath.Join(home, ".gemini", "config", "config.json") + `"`},
+			wantDec: protocol.DecisionForceAsk,
+		},
+		{
 			name:    "meta-guard blocks agy-guard mode shadow",
 			tool:    "run_command",
 			args:    map[string]interface{}{"CommandLine": `agy-guard mode shadow`},
