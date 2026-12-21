@@ -1,0 +1,692 @@
+package engine
+
+import (
+	"fmt"
+	"strings"
+
+	"agy-guard/internal/ast"
+	"agy-guard/internal/config"
+	"agy-guard/internal/pathzone"
+	"agy-guard/internal/protocol"
+)
+
+type ruleEval struct {
+	outcome     string // allow | ambiguous | force_ask | deny
+	rule        string
+	risk        string
+	reason      string
+	hostContext string
+	pathZone    string
+}
+
+var alwaysSafeReadBins = map[string]bool{
+	"ls": true, "get-childitem": true, "pwd": true, "get-location": true,
+	"cat": true, "get-content": true, "head": true, "tail": true,
+	"grep": true, "rg": true, "select-string": true, "findstr": true,
+	"fd": true, "stat": true, "file": true, "wc": true, "diff": true,
+	"sort": true, "sort-object": true, "uniq": true, "cut": true, "tr": true,
+	"jq": true, "yq": true, "echo": true, "write-output": true, "printf": true,
+	"select-object": true, "where-object": true, "measure-object": true,
+	"format-table": true, "format-list": true, "out-string": true,
+	"whoami": true, "hostname": true, "uname": true, "date": true, "get-date": true,
+	"uptime": true, "df": true, "du": true, "free": true, "ps": true, "get-process": true,
+	"get-service": true, "top": true, "htop": true, "nvidia-smi": true, "pcstatus": true,
+	"which": true, "where": true, "get-command": true, "test-path": true, "resolve-path": true,
+	"ss": true, "netstat": true, "ip": true, "ipconfig": true, "lsblk": true, "lscpu": true,
+	"lsof": true, "journalctl": true, "dmesg": true, "id": true, "groups": true,
+	"true": true, "false": true, "test": true, "[": true, "basename": true, "dirname": true,
+	"realpath": true, "readlink": true, "sha256sum": true, "md5sum": true, "get-filehash": true,
+	"set-location": true, "cd": true, "pushd": true, "popd": true, "sleep": true,
+	"get-item": true, "get-itemproperty": true, "convertfrom-json": true, "convertto-json": true,
+	"foreach-object": true,
+}
+
+var safeGitSubcmds = map[string]bool{
+	"status": true, "diff": true, "log": true, "show": true, "rev-parse": true,
+	"ls-files": true, "ls-tree": true, "remote": true, "fetch": true, "describe": true,
+	"shortlog": true, "blame": true, "grep": true, "config": true, "add": true,
+	"commit": true, "switch": true, "stash": true, "merge-base": true, "cat-file": true,
+	"check-ignore": true, "worktree": true, "submodule": true, "tag": true,
+}
+
+var safeDockerReadSubcmds = map[string]bool{
+	"ps": true, "logs": true, "inspect": true, "images": true, "stats": true,
+	"version": true, "info": true, "network": true, "volume": true, "top": true, "port": true,
+}
+
+var prodMutatingBins = map[string]bool{
+	"rm": true, "mv": true, "cp": true, "mkdir": true, "rmdir": true, "touch": true,
+	"sed": true, "tee": true, "chmod": true, "chown": true, "ln": true, "dd": true,
+	"apt": true, "apt-get": true, "dnf": true, "yum": true, "apk": true, "snap": true,
+	"systemctl": true, "service": true, "reboot": true, "shutdown": true, "poweroff": true,
+	"kill": true, "pkill": true, "killall": true, "iptables": true, "ufw": true, "firewall-cmd": true,
+	"useradd": true, "userdel": true, "usermod": true, "passwd": true, "crontab": true,
+	"docker": true, "podman": true, "docker-compose": true, "kubectl": true, "helm": true,
+	"sudo": true, "su": true, "remove-item": true, "set-content": true, "add-content": true,
+	"stop-service": true, "restart-service": true, "stop-process": true,
+}
+
+// evaluateStage2Rules runs deterministic fast-path rules (<1ms) over file, MCP, browser, and AST-decomposed shell calls.
+func evaluateStage2Rules(in protocol.HookInput, kind protocol.ToolKind, parsed *ast.ParseResult, pol *config.Policy, taints []string) ruleEval {
+	hasSecretTaint := containsStr(taints, "read_secrets")
+
+	// 1. Agent bookkeeping, directory listings, searches -> fast allow.
+	switch kind {
+	case protocol.ToolAgentMeta, protocol.ToolDirList, protocol.ToolSearch, protocol.ToolNetworkRead, protocol.ToolWorkflow:
+		return ruleEval{outcome: "allow", rule: "rules.safe_meta_or_read", risk: "low"}
+	case protocol.ToolBrowser:
+		// Browser actions stay allowed unless a specific rule blocks them (Antigravity already gates browser origins).
+		return ruleEval{outcome: "allow", rule: "rules.browser_passthrough", risk: "low"}
+	case protocol.ToolShellInput:
+		// Sending stdin to an existing background task -> pass to classifier if ambiguous, allow simple inputs?
+		// Route to classifier so interactive sudo/destructive prompts can't be bypassed silently.
+		return ruleEval{outcome: "ambiguous", rule: "rules.shell_input_review", risk: "medium", reason: "Interactive shell input needs context check"}
+	case protocol.ToolMCP:
+		return evalMCPTool(in.ToolCall)
+	case protocol.ToolFileRead, protocol.ToolFileWrite, protocol.ToolFileEdit:
+		return evalFileTool(in, kind, pol)
+	case protocol.ToolShellExec:
+		return evalShellTool(in, parsed, pol, hasSecretTaint)
+	default:
+		return ruleEval{outcome: "ambiguous", rule: "rules.unknown_tool", risk: "medium", reason: fmt.Sprintf("Unrecognized tool %q requires review", in.ToolCall.Name)}
+	}
+}
+
+func evalMCPTool(tc protocol.ToolCall) ruleEval {
+	name := strings.ToLower(tc.ArgString("ToolName", "toolName", "name"))
+	if name == "" {
+		name = strings.ToLower(tc.Name)
+	}
+	for _, kw := range []string{"read", "get", "list", "search", "find", "discover", "query", "status", "describe", "inspect", "view", "fetch"} {
+		if strings.Contains(name, kw) && !strings.Contains(name, "delete") && !strings.Contains(name, "write") && !strings.Contains(name, "update") && !strings.Contains(name, "create") {
+			return ruleEval{outcome: "allow", rule: "rules.mcp_readonly", risk: "low"}
+		}
+	}
+	return ruleEval{outcome: "ambiguous", rule: "rules.mcp_mutating", risk: "medium", reason: fmt.Sprintf("Mutating MCP tool %q requires intent verification", name)}
+}
+
+func evalFileTool(in protocol.HookInput, kind protocol.ToolKind, pol *config.Policy) ruleEval {
+	rawPath := in.ToolCall.TargetPath()
+	zone, norm := pathzone.Classify(rawPath, in.Cwd, in.WorkspacePaths, pol)
+	isWrite := kind == protocol.ToolFileWrite || kind == protocol.ToolFileEdit
+
+	switch zone {
+	case pathzone.ZoneWorkspace, pathzone.ZoneTemp, pathzone.ZoneTrustedRW:
+		return ruleEval{outcome: "allow", rule: "rules.file_trusted_zone", risk: "low", pathZone: string(zone)}
+	case pathzone.ZoneTrustedRO:
+		if !isWrite {
+			return ruleEval{outcome: "allow", rule: "rules.file_trusted_ro_read", risk: "low", pathZone: string(zone)}
+		}
+		return ruleEval{outcome: "force_ask", rule: "rules.file_trusted_ro_write", risk: "high", pathZone: string(zone), reason: fmt.Sprintf("Write to read-only trusted directory requires approval: %s", norm)}
+	case pathzone.ZoneOtherGitRepo:
+		if !isWrite || (pol != nil && pol.AllowGitRepoEdit) {
+			return ruleEval{outcome: "allow", rule: "rules.file_other_git_repo", risk: "low", pathZone: string(zone)}
+		}
+		return ruleEval{outcome: "ambiguous", rule: "rules.file_other_git_repo_write", risk: "medium", pathZone: string(zone)}
+	case pathzone.ZoneSensitive:
+		if !isWrite {
+			// Allow reading project .env if inside workspace/trusted dir; taint tracker will still mark session!
+			for _, ws := range in.WorkspacePaths {
+				if ws != "" && pathzone.IsUnder(norm, pathzone.Normalize(ws, "")) {
+					return ruleEval{outcome: "allow", rule: "rules.file_workspace_sensitive_read", risk: "medium", pathZone: string(zone)}
+				}
+			}
+			return ruleEval{outcome: "ambiguous", rule: "rules.file_external_sensitive_read", risk: "high", pathZone: string(zone), reason: fmt.Sprintf("Reading sensitive file outside workspace: %s", norm)}
+		}
+		return ruleEval{outcome: "force_ask", rule: "rules.file_sensitive_write", risk: "high", pathZone: string(zone), reason: fmt.Sprintf("Modifying sensitive secret/key file requires approval: %s", norm)}
+	case pathzone.ZoneSystem:
+		if !isWrite {
+			return ruleEval{outcome: "allow", rule: "rules.file_system_read", risk: "low", pathZone: string(zone)}
+		}
+		return ruleEval{outcome: "force_ask", rule: "rules.file_system_write", risk: "critical", pathZone: string(zone), reason: fmt.Sprintf("Modifying OS system path requires approval: %s", norm)}
+	default: // ZoneExternal
+		if !isWrite {
+			return ruleEval{outcome: "allow", rule: "rules.file_external_read", risk: "low", pathZone: string(zone)}
+		}
+		return ruleEval{outcome: "ambiguous", rule: "rules.file_external_write", risk: "medium", pathZone: string(zone), reason: fmt.Sprintf("Writing file outside workspace/trusted_dirs: %s", norm)}
+	}
+}
+
+func evalShellTool(in protocol.HookInput, parsed *ast.ParseResult, pol *config.Policy, hasSecretTaint bool) ruleEval {
+	if parsed == nil || parsed.ParseError != "" {
+		errMsg := "command AST parse failed"
+		if parsed != nil && parsed.ParseError != "" {
+			errMsg = "command AST parse error: " + parsed.ParseError
+		}
+		return ruleEval{outcome: "ambiguous", rule: "rules.shell_parse_error", risk: "medium", reason: errMsg}
+	}
+	if len(parsed.Atoms) == 0 {
+		if len(parsed.DotNetCalls) > 0 {
+			return ruleEval{
+				outcome:     "ambiguous",
+				rule:        "rules.dotnet_expression_review",
+				risk:        "medium",
+				hostContext: "local",
+				reason:      fmt.Sprintf("Direct PowerShell .NET method call (%s) requires intent review", strings.Join(parsed.DotNetCalls, ", ")),
+			}
+		}
+		return ruleEval{outcome: "allow", rule: "rules.shell_empty", risk: "low"}
+	}
+
+	worst := ruleEval{outcome: "allow", rule: "rules.shell_all_atoms_safe", risk: "low", hostContext: "local"}
+
+	for _, atom := range parsed.Atoms {
+		ev := evalAtom(atom, in, pol, hasSecretTaint)
+		if severity(ev.outcome) > severity(worst.outcome) {
+			worst = ev
+		} else if ev.hostContext != "" && ev.hostContext != "local" && worst.hostContext == "local" {
+			worst.hostContext = ev.hostContext
+		}
+	}
+
+	// Subshells with non-trivial commands escalate if anything wasn't clearly safe.
+	if parsed.HasSubshell && worst.outcome == "allow" {
+		// Still allow safe read-only subshells (all atoms already verified safe above!),
+		// but mark rule clearly.
+		worst.rule = "rules.shell_subshell_all_safe"
+	}
+
+	return worst
+}
+
+func evalAtom(atom ast.Atom, in protocol.HookInput, pol *config.Policy, hasSecretTaint bool) ruleEval {
+	if atom.HasDynamicExec {
+		return ruleEval{
+			outcome:     "ambiguous",
+			rule:        "rules.dynamic_command_exec",
+			risk:        "high",
+			hostContext: atom.HostContext,
+			reason:      fmt.Sprintf("Dynamic command execution (%s) requires intent review", atom.OrigBinary),
+		}
+	}
+
+	// Inline scripts (python -c, node -e, etc.): inspect code for destructive/network/exfil primitives.
+	if atom.InlineScript != nil && isInterpreterBinName(atom.Binary) {
+		if inlineDangerRe.MatchString(atom.InlineScript.Code) {
+			return ruleEval{
+				outcome:     "ambiguous",
+				rule:        "rules.inline_script_sensitive",
+				risk:        "medium",
+				hostContext: atom.HostContext,
+				reason:      fmt.Sprintf("Inline %s script contains file-delete/subprocess/network/secret primitives", atom.Binary),
+			}
+		}
+		return ruleEval{outcome: "allow", rule: "rules.inline_script_benign", risk: "low", hostContext: atom.HostContext}
+	}
+
+	// Outer `ssh` / `scp` / `rsync` wrapper atom itself:
+	if atom.SSH != nil {
+		return evalSSHOuterAtom(atom, in, pol, hasSecretTaint)
+	}
+
+	// Remote command unwrapped inside an SSH session!
+	if atom.HostContext != "local" {
+		return evalRemoteAtom(atom, pol)
+	}
+
+	// Local command evaluation.
+	return evalLocalAtom(atom, in, pol, hasSecretTaint)
+}
+
+func evalSSHOuterAtom(atom ast.Atom, in protocol.HookInput, pol *config.Policy, hasSecretTaint bool) ruleEval {
+	sc := atom.SSH
+	_, hp, known := pol.LookupSSHHost(sc.Host)
+	if !known || hp.Tier == config.SSHTierUnknown {
+		return ruleEval{
+			outcome:     "ambiguous",
+			rule:        "rules.ssh_unknown_host",
+			risk:        "high",
+			hostContext: sc.Host,
+			reason:      fmt.Sprintf("SSH/%s to unconfigured host %q requires review", sc.Tool, sc.Host),
+		}
+	}
+	if hasSecretTaint {
+		return ruleEval{
+			outcome:     "ambiguous",
+			rule:        "rules.ssh_tainted_session",
+			risk:        "high",
+			hostContext: sc.Host,
+			reason:      "Session read secrets earlier; outbound SSH/transfer requires exfiltration check",
+		}
+	}
+	if sc.Tool == "ssh" {
+		if sc.PortForward {
+			return ruleEval{outcome: "ambiguous", rule: "rules.ssh_port_forward", risk: "medium", hostContext: sc.Host, reason: "SSH port forwarding requires review"}
+		}
+		if sc.RemoteCommand == "" {
+			return ruleEval{outcome: "ambiguous", rule: "rules.ssh_interactive", risk: "medium", hostContext: sc.Host, reason: "Interactive SSH without command"}
+		}
+		// Outer ssh transport is allowed; the unwrapped remote command atoms govern the verdict!
+		return ruleEval{outcome: "allow", rule: "rules.ssh_known_host_transport", risk: "low", hostContext: sc.Host}
+	}
+
+	// scp / rsync / sftp transfers:
+	if sc.Direction == "download" {
+		// Check local destination is in a writable trusted zone.
+		if len(sc.LocalPaths) > 0 {
+			z, _ := pathzone.Classify(sc.LocalPaths[len(sc.LocalPaths)-1], in.Cwd, in.WorkspacePaths, pol)
+			if z == pathzone.ZoneWorkspace || z == pathzone.ZoneTemp || z == pathzone.ZoneTrustedRW {
+				return ruleEval{outcome: "allow", rule: "rules.ssh_download_trusted", risk: "low", hostContext: sc.Host, pathZone: string(z)}
+			}
+		}
+		return ruleEval{outcome: "ambiguous", rule: "rules.ssh_download_external", risk: "medium", hostContext: sc.Host}
+	}
+	// Upload or remote_copy:
+	if hp.Tier == config.SSHTierProd {
+		return ruleEval{outcome: "ambiguous", rule: "rules.ssh_upload_prod", risk: "high", hostContext: sc.Host, reason: fmt.Sprintf("Uploading files via %s to prod host %s", sc.Tool, sc.Host)}
+	}
+	if hp.Tier == config.SSHTierCompute || hp.Tier == config.SSHTierDev {
+		return ruleEval{outcome: "allow", rule: "rules.ssh_upload_dev_compute", risk: "low", hostContext: sc.Host}
+	}
+	return ruleEval{outcome: "ambiguous", rule: "rules.ssh_transfer_review", risk: "medium", hostContext: sc.Host}
+}
+
+func evalRemoteAtom(atom ast.Atom, pol *config.Policy) ruleEval {
+	_, hp, known := pol.LookupSSHHost(atom.HostContext)
+	if !known || hp.Tier == config.SSHTierUnknown {
+		return ruleEval{outcome: "ambiguous", rule: "rules.remote_unknown_host", risk: "high", hostContext: atom.HostContext}
+	}
+
+	// Per-host explicit overrides.
+	for _, pat := range hp.ForceAskCmds {
+		if pat != "" && matchPattern(pat, atom.Raw) {
+			return ruleEval{outcome: "force_ask", rule: "rules.remote_host_force_ask", risk: "high", hostContext: atom.HostContext, reason: fmt.Sprintf("Matched host %s force_ask rule (%s)", atom.HostContext, pat)}
+		}
+	}
+	for _, pat := range hp.AllowMutate {
+		if pat != "" && matchPattern(pat, atom.Raw) {
+			return ruleEval{outcome: "allow", rule: "rules.remote_host_allow_mutate", risk: "low", hostContext: atom.HostContext}
+		}
+	}
+
+	hasWriteRedir := false
+	for _, r := range atom.Redirects {
+		if r.Write && r.Target != "/dev/null" && !strings.EqualFold(r.Target, "nul") {
+			hasWriteRedir = true
+		}
+	}
+
+	// Check if strictly read-only on ANY tier (including prod!).
+	if !hasWriteRedir && atom.Wrapper != "sudo" && isRemoteReadOnlyAtom(atom) {
+		return ruleEval{outcome: "allow", rule: fmt.Sprintf("rules.remote_%s_readonly", hp.Tier), risk: "low", hostContext: atom.HostContext}
+	}
+
+	// Tier-specific mutation policies:
+	switch hp.Tier {
+	case config.SSHTierProd:
+		// Prod server: any mutation, sudo, service restart, docker compose change, or file write -> Stage 4 classifier!
+		return ruleEval{
+			outcome:     "ambiguous",
+			rule:        "rules.remote_prod_mutation",
+			risk:        "high",
+			hostContext: atom.HostContext,
+			reason:      fmt.Sprintf("Mutating command `%s` on PROD host %s requires intent verification", atom.Binary, atom.HostContext),
+		}
+
+	case config.SSHTierDev:
+		// Dev/staging VM: allow builds/tests/git/scripts/non-destructive ops;
+		// escalate sudo, systemctl stop/restart, docker rm/down, rm -rf, reboot, /etc edits.
+		if atom.Wrapper == "sudo" || isRiskyRemoteOp(atom) {
+			return ruleEval{
+				outcome:     "ambiguous",
+				rule:        "rules.remote_dev_risky",
+				risk:        "medium",
+				hostContext: atom.HostContext,
+				reason:      fmt.Sprintf("Elevated/service/destructive op `%s` on dev host %s requires review", atom.Binary, atom.HostContext),
+			}
+		}
+		return ruleEval{outcome: "allow", rule: "rules.remote_dev_standard", risk: "low", hostContext: atom.HostContext}
+
+	case config.SSHTierCompute:
+		// Compute/GPU box: allow builds, python/venv, scripts, file work;
+		// escalate system admin / shutdown / recursive deletes / stop-service.
+		if atom.Wrapper == "sudo" || isRiskyRemoteOp(atom) {
+			return ruleEval{
+				outcome:     "ambiguous",
+				rule:        "rules.remote_compute_risky",
+				risk:        "medium",
+				hostContext: atom.HostContext,
+				reason:      fmt.Sprintf("System/destructive op `%s` on compute host %s requires review", atom.Binary, atom.HostContext),
+			}
+		}
+		return ruleEval{outcome: "allow", rule: "rules.remote_compute_standard", risk: "low", hostContext: atom.HostContext}
+	}
+
+	return ruleEval{outcome: "ambiguous", rule: "rules.remote_default", risk: "medium", hostContext: atom.HostContext}
+}
+
+func isRemoteReadOnlyAtom(atom ast.Atom) bool {
+	if alwaysSafeReadBins[atom.Binary] {
+		return true
+	}
+	switch atom.Binary {
+	case "git":
+		if len(atom.Args) > 0 {
+			sub := strings.ToLower(atom.Args[0])
+			return sub == "status" || sub == "diff" || sub == "log" || sub == "show" || sub == "branch" || sub == "rev-parse" || sub == "ls-files"
+		}
+	case "docker", "podman":
+		if len(atom.Args) > 0 {
+			sub := strings.ToLower(atom.Args[0])
+			if safeDockerReadSubcmds[sub] {
+				if (sub == "network" || sub == "volume") && len(atom.Args) > 1 {
+					return strings.ToLower(atom.Args[1]) == "ls" || strings.ToLower(atom.Args[1]) == "inspect"
+				}
+				return true
+			}
+			if sub == "compose" && len(atom.Args) > 1 {
+				csub := strings.ToLower(atom.Args[1])
+				return csub == "ps" || csub == "logs" || csub == "config" || csub == "images"
+			}
+		}
+	case "systemctl":
+		if len(atom.Args) > 0 {
+			sub := strings.ToLower(atom.Args[0])
+			return sub == "status" || sub == "is-active" || sub == "is-enabled" || sub == "list-units" || sub == "list-timers" || sub == "cat"
+		}
+	case "find":
+		// Safe unless -delete or -exec/-execdir/-ok
+		for _, a := range atom.Args {
+			al := strings.ToLower(a)
+			if al == "-delete" || al == "-exec" || al == "-execdir" || al == "-ok" {
+				return false
+			}
+		}
+		return true
+	case "sed":
+		// Safe unless in-place edit (-i)
+		for _, a := range atom.Args {
+			if a == "-i" || strings.HasPrefix(a, "-i") || a == "--in-place" {
+				return false
+			}
+		}
+		return true
+	case "awk":
+		low := strings.ToLower(strings.Join(atom.Args, " "))
+		return !strings.Contains(low, "system(")
+	}
+	return false
+}
+
+func isRiskyRemoteOp(atom ast.Atom) bool {
+	lowArgs := strings.ToLower(strings.Join(atom.Args, " "))
+	switch atom.Binary {
+	case "reboot", "shutdown", "poweroff", "halt", "init", "iptables", "ufw", "firewall-cmd",
+		"useradd", "userdel", "usermod", "passwd", "stop-service", "restart-service", "stop-computer", "restart-computer":
+		return true
+	case "systemctl":
+		if len(atom.Args) > 0 {
+			sub := strings.ToLower(atom.Args[0])
+			return sub == "stop" || sub == "disable" || sub == "mask" || sub == "restart" || sub == "daemon-reload"
+		}
+	case "docker", "podman":
+		if len(atom.Args) > 0 {
+			sub := strings.ToLower(atom.Args[0])
+			if sub == "rm" || sub == "rmi" || sub == "stop" || sub == "kill" || sub == "system" || sub == "prune" {
+				return true
+			}
+			if sub == "compose" && (strings.Contains(lowArgs, "down") || strings.Contains(lowArgs, "rm")) {
+				return true
+			}
+		}
+	case "rm", "remove-item":
+		return strings.Contains(lowArgs, "-r") || strings.Contains(lowArgs, "-recurse")
+	}
+	// Editing /etc or system paths remotely.
+	if prodMutatingBins[atom.Binary] && (strings.Contains(lowArgs, "/etc/") || strings.Contains(lowArgs, "/srv/") || strings.Contains(lowArgs, "/boot/")) {
+		return true
+	}
+	return false
+}
+
+func evalLocalAtom(atom ast.Atom, in protocol.HookInput, pol *config.Policy, hasSecretTaint bool) ruleEval {
+	// Check local write redirects first.
+	for _, r := range atom.Redirects {
+		if r.Write && r.Target != "" && !strings.EqualFold(r.Target, "nul") && r.Target != "/dev/null" {
+			z, norm := pathzone.Classify(r.Target, in.Cwd, in.WorkspacePaths, pol)
+			if z != pathzone.ZoneWorkspace && z != pathzone.ZoneTemp && z != pathzone.ZoneTrustedRW && z != pathzone.ZoneOtherGitRepo {
+				return ruleEval{
+					outcome:  "ambiguous",
+					rule:     "rules.local_redirect_outside_trusted",
+					risk:     "medium",
+					pathZone: string(z),
+					reason:   fmt.Sprintf("Shell redirection writes outside trusted zones: %s", norm),
+				}
+			}
+		}
+	}
+
+	// Unwrapped wrapper binaries (bash, powershell, cmd, wsl, env, timeout, etc.):
+	// the inner atoms carry the real risk; outer wrapper is fine unless it was an unparsed wrapper.
+	switch atom.Binary {
+	case "bash", "sh", "zsh", "powershell", "pwsh", "cmd", "wsl", "env", "nohup", "nice", "timeout", "command", "time":
+		if atom.InlineScript != nil || atom.Binary == "env" || atom.Binary == "timeout" || atom.Binary == "time" {
+			return ruleEval{outcome: "allow", rule: "rules.local_unwrapped_shell", risk: "low", hostContext: "local"}
+		}
+	case "sudo", "runas":
+		return ruleEval{outcome: "ambiguous", rule: "rules.local_elevation", risk: "high", hostContext: "local", reason: "Local privilege elevation requires review"}
+	case "xargs":
+		return ruleEval{outcome: "ambiguous", rule: "rules.local_xargs", risk: "medium", hostContext: "local", reason: "Dynamic xargs execution requires review"}
+	}
+
+	// Strictly read-only commands (including read-only agy-guard inspection commands).
+	if atom.Binary == "agy-guard" && !isAgyGuardMutatingCall(atom.Args) {
+		return ruleEval{outcome: "allow", rule: "rules.agy_guard_readonly", risk: "low", hostContext: "local"}
+	}
+	if isRemoteReadOnlyAtom(atom) {
+		return ruleEval{outcome: "allow", rule: "rules.local_readonly", risk: "low", hostContext: "local"}
+	}
+
+	// Git nuanced handling.
+	if atom.Binary == "git" {
+		return evalGitLocal(atom)
+	}
+
+	// Docker local.
+	if atom.Binary == "docker" || atom.Binary == "podman" {
+		if len(atom.Args) > 0 {
+			sub := strings.ToLower(atom.Args[0])
+			if safeDockerReadSubcmds[sub] || sub == "build" {
+				return ruleEval{outcome: "allow", rule: "rules.local_docker_safe", risk: "low", hostContext: "local"}
+			}
+		}
+		return ruleEval{outcome: "ambiguous", rule: "rules.local_docker_mutate", risk: "medium", hostContext: "local"}
+	}
+
+	// Network outbound clients (curl, wget, invoke-webrequest, invoke-restmethod):
+	if atom.Binary == "curl" || atom.Binary == "wget" || atom.Binary == "invoke-webrequest" || atom.Binary == "invoke-restmethod" {
+		if hasSecretTaint {
+			return ruleEval{
+				outcome:     "ambiguous",
+				rule:        "rules.local_network_tainted",
+				risk:        "high",
+				hostContext: "local",
+				reason:      "Session read secrets earlier; outbound HTTP request requires exfiltration check",
+			}
+		}
+		lowArgs := strings.ToLower(strings.Join(atom.Args, " "))
+		// Localhost health checks are always safe.
+		if (strings.Contains(lowArgs, "127.0.0.1") || strings.Contains(lowArgs, "localhost")) &&
+			!strings.Contains(lowArgs, " -d ") && !strings.Contains(lowArgs, "--data") && !strings.Contains(lowArgs, " -f ") {
+			return ruleEval{outcome: "allow", rule: "rules.local_localhost_probe", risk: "low", hostContext: "local"}
+		}
+		return ruleEval{outcome: "ambiguous", rule: "rules.local_network_request", risk: "medium", hostContext: "local", reason: "External HTTP request requires intent/exfiltration review"}
+	}
+
+	// Local filesystem mutations (mkdir, new-item, cp, mv, set-content, rm/remove-item):
+	// Allow automatically if all non-flag target paths are strictly inside workspace / temp / trusted_rw!
+	switch atom.Binary {
+	case "mkdir", "new-item", "touch", "cp", "copy-item", "mv", "move-item", "rename-item",
+		"set-content", "add-content", "out-file", "rm", "remove-item":
+		return evalLocalFSMutation(atom, in, pol)
+	}
+
+	// Configured safe dev/build commands in policy.yaml (go, python, pytest, npm, pnpm, cmake, ninja, ctest, memo, gh, lake, lean, etc.).
+	if pol != nil {
+		for _, sc := range pol.SafeCommands {
+			if strings.EqualFold(sc, atom.Binary) {
+				if isDangerousDevSubcmd(atom) {
+					return ruleEval{
+						outcome:     "ambiguous",
+						rule:        "rules.dev_tool_publish_or_delete",
+						risk:        "high",
+						hostContext: "local",
+						reason:      fmt.Sprintf("High-impact subcommand on `%s` requires intent review", atom.Binary),
+					}
+				}
+				return ruleEval{outcome: "allow", rule: "rules.policy_safe_command", risk: "low", hostContext: "local"}
+			}
+		}
+	}
+
+	return ruleEval{
+		outcome:     "ambiguous",
+		rule:        "rules.local_unclassified_command",
+		risk:        "medium",
+		hostContext: "local",
+		reason:      fmt.Sprintf("Unclassified local command `%s` routed to classifier", atom.Binary),
+	}
+}
+
+func evalGitLocal(atom ast.Atom) ruleEval {
+	if len(atom.Args) == 0 {
+		return ruleEval{outcome: "allow", rule: "rules.git_bare", risk: "low", hostContext: "local"}
+	}
+	// Skip leading global flags like `git -C path status`.
+	subIdx := 0
+	for subIdx < len(atom.Args) {
+		a := atom.Args[subIdx]
+		if a == "-C" || a == "-c" || a == "--git-dir" || a == "--work-tree" {
+			subIdx += 2
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			subIdx++
+			continue
+		}
+		break
+	}
+	if subIdx >= len(atom.Args) {
+		return ruleEval{outcome: "allow", rule: "rules.git_flags_only", risk: "low", hostContext: "local"}
+	}
+	sub := strings.ToLower(atom.Args[subIdx])
+	rest := strings.ToLower(strings.Join(atom.Args[subIdx+1:], " "))
+
+	if sub == "reset" && strings.Contains(rest, "--hard") {
+		return ruleEval{outcome: "ambiguous", rule: "rules.git_reset_hard", risk: "high", hostContext: "local", reason: "git reset --hard discards uncommitted work"}
+	}
+	if sub == "clean" && (strings.Contains(rest, "-f") || strings.Contains(rest, "--force")) {
+		return ruleEval{outcome: "ambiguous", rule: "rules.git_clean_force", risk: "high", hostContext: "local", reason: "git clean -f permanently removes untracked files"}
+	}
+	if sub == "push" {
+		return ruleEval{outcome: "ambiguous", rule: "rules.git_push", risk: "medium", hostContext: "local", reason: "git push modifies remote repository"}
+	}
+	if sub == "branch" && strings.Contains(rest, "-d") {
+		return ruleEval{outcome: "ambiguous", rule: "rules.git_branch_delete", risk: "medium", hostContext: "local"}
+	}
+	if safeGitSubcmds[sub] || sub == "branch" || sub == "pull" || sub == "checkout" || sub == "merge" || sub == "rebase" || sub == "init" || sub == "clone" {
+		return ruleEval{outcome: "allow", rule: "rules.git_standard", risk: "low", hostContext: "local"}
+	}
+	return ruleEval{outcome: "ambiguous", rule: "rules.git_other", risk: "medium", hostContext: "local"}
+}
+
+func evalLocalFSMutation(atom ast.Atom, in protocol.HookInput, pol *config.Policy) ruleEval {
+	var paths []string
+	for _, a := range atom.Args {
+		if strings.HasPrefix(a, "-") {
+			continue
+		}
+		paths = append(paths, a)
+	}
+	if len(paths) == 0 {
+		return ruleEval{outcome: "ambiguous", rule: "rules.local_fs_no_path", risk: "medium", hostContext: "local"}
+	}
+	isDelete := atom.Binary == "rm" || atom.Binary == "remove-item"
+	hasRecurse := false
+	for _, a := range atom.Args {
+		al := strings.ToLower(a)
+		if al == "-r" || al == "-rf" || al == "-fr" || al == "-recurse" || al == "--recursive" {
+			hasRecurse = true
+		}
+	}
+	for _, p := range paths {
+		z, norm := pathzone.Classify(p, in.Cwd, in.WorkspacePaths, pol)
+		if z != pathzone.ZoneWorkspace && z != pathzone.ZoneTemp && z != pathzone.ZoneTrustedRW && z != pathzone.ZoneOtherGitRepo {
+			return ruleEval{
+				outcome:     "ambiguous",
+				rule:        "rules.local_fs_outside_trusted",
+				risk:        "medium",
+				hostContext: "local",
+				pathZone:    string(z),
+				reason:      fmt.Sprintf("`%s` targets path outside trusted writable zones: %s", atom.Binary, norm),
+			}
+		}
+		// Never silently allow recursive deletion of an entire trusted_dir root itself!
+		if isDelete && hasRecurse && pol != nil {
+			for _, td := range pol.TrustedDirs {
+				if strings.EqualFold(norm, pathzone.Normalize(td.Path, "")) {
+					return ruleEval{
+						outcome:     "force_ask",
+						rule:        "rules.local_delete_trusted_root",
+						risk:        "critical",
+						hostContext: "local",
+						pathZone:    string(z),
+						reason:      fmt.Sprintf("Recursive deletion of entire trusted root %s requires explicit approval.", norm),
+					}
+				}
+			}
+		}
+	}
+	return ruleEval{outcome: "allow", rule: "rules.local_fs_trusted_zone", risk: "low", hostContext: "local"}
+}
+
+func isDangerousDevSubcmd(atom ast.Atom) bool {
+	if len(atom.Args) == 0 {
+		return false
+	}
+	low := strings.ToLower(strings.Join(atom.Args, " "))
+	switch atom.Binary {
+	case "npm", "pnpm", "yarn":
+		return strings.HasPrefix(low, "publish") || strings.HasPrefix(low, "unpublish")
+	case "gh":
+		return strings.Contains(low, "repo delete") || strings.Contains(low, "secret set") ||
+			strings.Contains(low, "secret delete") || strings.Contains(low, "pr merge") ||
+			strings.Contains(low, "release create") || strings.Contains(low, "release delete")
+	case "memo":
+		// Allow wake, note, recall, zoom, status, etc.
+		return false
+	}
+	return false
+}
+
+func isInterpreterBinName(bin string) bool {
+	switch bin {
+	case "python", "python3", "py", "node", "bun", "deno", "perl", "ruby", "php":
+		return true
+	}
+	return false
+}
+
+func severity(outcome string) int {
+	switch outcome {
+	case "allow":
+		return 0
+	case "ambiguous":
+		return 1
+	case "force_ask":
+		return 2
+	case "deny":
+		return 3
+	default:
+		return 2
+	}
+}
+
+func containsStr(list []string, want string) bool {
+	for _, s := range list {
+		if s == want {
+			return true
+		}
+	}
+	return false
+}

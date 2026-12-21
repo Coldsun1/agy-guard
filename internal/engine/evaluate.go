@@ -1,0 +1,315 @@
+package engine
+
+import (
+	"context"
+	"fmt"
+	"sort"
+	"time"
+
+	"agy-guard/internal/ast"
+	"agy-guard/internal/audit"
+	"agy-guard/internal/classifier"
+	"agy-guard/internal/config"
+	"agy-guard/internal/protocol"
+	"agy-guard/internal/transcript"
+)
+
+// EvalReport bundles the Antigravity protojson output with rich trace details for `agy-guard test` and audit logs.
+type EvalReport struct {
+	Output         protocol.PreToolUseOutput `json:"output"`
+	EngineDecision string                    `json:"engine_decision"`
+	Stage          string                    `json:"stage"`
+	Rule           string                    `json:"rule"`
+	Risk           string                    `json:"risk"`
+	Reason         string                    `json:"reason"`
+	HostContext    string                    `json:"host_context,omitempty"`
+	PathZone       string                    `json:"path_zone,omitempty"`
+	Taints         []string                  `json:"taints,omitempty"`
+	Model          string                    `json:"model,omitempty"`
+	LatencyMS      int64                     `json:"latency_ms"`
+	Parsed         *ast.ParseResult          `json:"parsed,omitempty"`
+}
+
+// Engine orchestrates Stages 0 -> 1 -> 2 -> 3 -> 4 cleanly and fail-closed.
+type Engine struct {
+	Watcher    *config.Watcher
+	Analyzer   *ast.Analyzer
+	State      *StateStore
+	Classifier classifier.Classifier
+	Audit      *audit.Logger
+}
+
+func New(watcher *config.Watcher, analyzer *ast.Analyzer, cls classifier.Classifier, logger *audit.Logger) *Engine {
+	return &Engine{
+		Watcher:    watcher,
+		Analyzer:   analyzer,
+		State:      NewStateStore(),
+		Classifier: cls,
+		Audit:      logger,
+	}
+}
+
+// EvaluatePreToolUse executes the full 5-stage pipeline for one PreToolUse hook call.
+func (e *Engine) EvaluatePreToolUse(ctx context.Context, in protocol.HookInput) (rep EvalReport) {
+	start := time.Now()
+	pol := e.Watcher.Get()
+	kind := protocol.ClassifyTool(in.ToolCall.Name)
+	summary := summarizeToolCall(in.ToolCall, kind)
+
+	// Panic safety: NEVER panic out into Antigravity's fail-open hook runner.
+	defer func() {
+		if r := recover(); r != nil {
+			rep = EvalReport{
+				Output: protocol.PreToolUseOutput{
+					Decision: protocol.DecisionForceAsk,
+					Reason:   fmt.Sprintf("agy-guard internal fail-closed recovery: %v", r),
+				},
+				EngineDecision: protocol.DecisionForceAsk,
+				Stage:          "fail_closed_panic",
+				Rule:           "internal.panic_recovery",
+				Risk:           "high",
+				Reason:         fmt.Sprintf("recovered panic: %v", r),
+				LatencyMS:      time.Since(start).Milliseconds(),
+			}
+		}
+		rep.LatencyMS = time.Since(start).Milliseconds()
+
+		// Shadow mode returns allow to Antigravity while logging the exact decision it WOULD enforce.
+		effective := rep.EngineDecision
+		if pol != nil && pol.Mode == config.ModeShadow {
+			effective = protocol.DecisionAllow
+			rep.Output = protocol.PreToolUseOutput{Decision: protocol.DecisionAllow}
+		} else {
+			rep.Output = protocol.PreToolUseOutput{
+				Decision: effective,
+			}
+			if effective != protocol.DecisionAllow {
+				rep.Output.Reason = rep.Reason
+			}
+		}
+
+		e.State.RecordPreDecision(in.ConversationID, in.ToolCall.ID, in.ToolCall.Name, summary, rep.Rule, rep.EngineDecision)
+		e.Audit.Log(audit.Entry{
+			Event:          "pre_tool_use",
+			Mode:           string(modeOf(pol)),
+			ConversationID: in.ConversationID,
+			ToolCallID:     in.ToolCall.ID,
+			ToolName:       in.ToolCall.Name,
+			ToolKind:       string(kind),
+			Summary:        summary,
+			EffectiveDec:   effective,
+			EngineDec:      rep.EngineDecision,
+			Stage:          rep.Stage,
+			Rule:           rep.Rule,
+			Risk:           rep.Risk,
+			Reason:         rep.Reason,
+			HostContext:    rep.HostContext,
+			PathZone:       rep.PathZone,
+			Taints:         rep.Taints,
+			Model:          rep.Model,
+			LatencyMS:      rep.LatencyMS,
+			RawArgKeys:     sortedKeys(in.ToolCall.Args),
+		})
+	}()
+
+	// Stage 1: Dual-Shell AST Decomposition (for shell calls).
+	var parsed *ast.ParseResult
+	if kind == protocol.ToolShellExec {
+		cmdLine := in.ToolCall.CommandLine()
+		res := e.Analyzer.Analyze(cmdLine, ast.DialectPowerShell, pol)
+		parsed = &res
+		rep.Parsed = parsed
+	}
+
+	// Stage 0: Unconditional Meta-Guard & Catastrophic Hard Denies.
+	if s0 := checkStage0MetaGuard(in, kind, parsed, pol); s0.decided {
+		rep.EngineDecision = s0.verdict
+		rep.Stage = "stage0_meta"
+		rep.Rule = s0.rule
+		rep.Risk = s0.risk
+		rep.Reason = s0.reason
+		return rep
+	}
+
+	// Update & fetch session taints (Stage 3).
+	taints := e.State.ActiveTaints(in.ConversationID)
+	rep.Taints = taints
+	e.State.ObserveTaint(in, kind, pol)
+
+	// Stage 2: Fast Deterministic Policy Engine (<1-5ms).
+	r2 := evaluateStage2Rules(in, kind, parsed, pol, taints)
+	rep.HostContext = r2.hostContext
+	rep.PathZone = r2.pathZone
+	switch r2.outcome {
+	case "allow":
+		rep.EngineDecision = protocol.DecisionAllow
+		rep.Stage = "stage2_rules"
+		rep.Rule = r2.rule
+		rep.Risk = r2.risk
+		rep.Reason = r2.reason
+		return rep
+	case "deny":
+		rep.EngineDecision = protocol.DecisionDeny
+		rep.Stage = "stage2_rules"
+		rep.Rule = r2.rule
+		rep.Risk = r2.risk
+		rep.Reason = r2.reason
+		return rep
+	case "force_ask":
+		rep.EngineDecision = protocol.DecisionForceAsk
+		rep.Stage = "stage2_rules"
+		rep.Rule = r2.rule
+		rep.Risk = r2.risk
+		rep.Reason = r2.reason
+		return rep
+	}
+
+	// Stage 3: Circuit Breaker before spending LLM calls on a wedged/looping agent.
+	if pol != nil {
+		if tripped, msg := e.State.CheckCircuitBreaker(in.ConversationID, pol.CircuitBreaker); tripped {
+			rep.EngineDecision = protocol.DecisionForceAsk
+			rep.Stage = "stage3_breaker"
+			rep.Rule = "circuit_breaker.tripped"
+			rep.Risk = "high"
+			rep.Reason = msg
+			return rep
+		}
+	}
+
+	// Stage 4: Reasoning-Blind LLM Classifier (Codex app-server / Ollama).
+	if pol == nil || !pol.Classifier.Enabled || e.Classifier == nil {
+		rep.EngineDecision = protocol.DecisionForceAsk
+		rep.Stage = "stage4_disabled"
+		rep.Rule = r2.rule
+		rep.Risk = r2.risk
+		rep.Reason = fmt.Sprintf("Ambiguous action (%s) and Stage 4 classifier disabled -> asking user.", r2.reason)
+		return rep
+	}
+
+	cleanCtx := transcript.Extract(
+		in.TranscriptPath,
+		in.LastUserInput,
+		pol.Classifier.MaxUserTurns,
+		pol.Classifier.MaxPriorToolCalls,
+	)
+
+	timeout := time.Duration(pol.Classifier.TimeoutSeconds) * time.Second
+	if timeout <= 0 || timeout > 16*time.Second {
+		timeout = 10 * time.Second
+	}
+	cctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	req := classifier.Request{
+		ConversationID: in.ConversationID,
+		ToolName:       in.ToolCall.Name,
+		ToolKind:       string(kind),
+		Summary:        summary,
+		Cwd:            in.Cwd,
+		WorkspacePaths: in.WorkspacePaths,
+		HostContext:    r2.hostContext,
+		HostTier:       hostTierOf(pol, r2.hostContext),
+		PathZone:       r2.pathZone,
+		Taints:         taints,
+		RuleHint:       r2.rule + ": " + r2.reason,
+		Parsed:         parsed,
+		Transcript:     cleanCtx,
+		Policy:         pol,
+	}
+
+	verdict, err := e.Classifier.Classify(cctx, req)
+	if err != nil {
+		// Strict fail-closed on classifier timeout / error!
+		rep.EngineDecision = protocol.DecisionForceAsk
+		rep.Stage = "stage4_fail_closed"
+		rep.Rule = "classifier.error_fail_closed"
+		rep.Risk = "high"
+		rep.Reason = fmt.Sprintf("agy-guard classifier unavailable (%v) — failing closed to ask approval for: %s", err, summary)
+		return rep
+	}
+
+	rep.Stage = "stage4_llm"
+	rep.Rule = "classifier." + verdict.Category
+	rep.Risk = verdict.Risk
+	rep.Model = verdict.Model
+	rep.Reason = fmt.Sprintf("[%s/%s] %s", verdict.Model, verdict.Risk, verdict.Reason)
+	switch verdict.Verdict {
+	case "allow":
+		// Extra safety: never let classifier auto-allow a critical risk.
+		if verdict.Risk == "critical" {
+			rep.EngineDecision = protocol.DecisionForceAsk
+		} else {
+			rep.EngineDecision = protocol.DecisionAllow
+		}
+	case "deny":
+		rep.EngineDecision = protocol.DecisionDeny
+	default:
+		rep.EngineDecision = protocol.DecisionForceAsk
+	}
+	return rep
+}
+
+// ObservePostToolUse correlates user approvals after a force_ask and logs the observation.
+func (e *Engine) ObservePostToolUse(in protocol.HookInput) {
+	pol := e.Watcher.Get()
+	pending, approved := e.State.ObservePostTool(in.ConversationID, in.ToolCall.ID)
+	if !approved {
+		return
+	}
+	e.Audit.Log(audit.Entry{
+		Event:          "post_tool_use",
+		Mode:           string(modeOf(pol)),
+		ConversationID: in.ConversationID,
+		ToolCallID:     in.ToolCall.ID,
+		ToolName:       pending.ToolName,
+		ToolKind:       string(protocol.ClassifyTool(pending.ToolName)),
+		Summary:        pending.Summary,
+		EffectiveDec:   "approved_by_user",
+		EngineDec:      protocol.DecisionForceAsk,
+		Stage:          "post_observed",
+		Rule:           pending.Rule,
+		UserApproved:   true,
+	})
+}
+
+func summarizeToolCall(tc protocol.ToolCall, kind protocol.ToolKind) string {
+	switch kind {
+	case protocol.ToolShellExec:
+		s := tc.CommandLine()
+		if len(s) > 220 {
+			return s[:220] + "..."
+		}
+		return s
+	case protocol.ToolFileRead, protocol.ToolFileWrite, protocol.ToolFileEdit:
+		return fmt.Sprintf("%s(%s)", tc.Name, tc.TargetPath())
+	default:
+		return tc.Name
+	}
+}
+
+func hostTierOf(pol *config.Policy, host string) string {
+	if pol == nil || host == "" || host == "local" {
+		return "local"
+	}
+	_, hp, _ := pol.LookupSSHHost(host)
+	return string(hp.Tier)
+}
+
+func modeOf(pol *config.Policy) config.Mode {
+	if pol == nil {
+		return config.ModeEnforce
+	}
+	return pol.Mode
+}
+
+func sortedKeys(m map[string]interface{}) []string {
+	if len(m) == 0 {
+		return nil
+	}
+	ks := make([]string, 0, len(m))
+	for k := range m {
+		ks = append(ks, k)
+	}
+	sort.Strings(ks)
+	return ks
+}

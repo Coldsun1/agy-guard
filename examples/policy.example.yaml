@@ -1,0 +1,94 @@
+# Example agy-guard policy configuration
+# Installed locally at: ~/.gemini/config/agy-guard/policy.yaml (never committed to git)
+# Hot-reloaded automatically by agy-guard daemon whenever modified.
+
+version: 1
+mode: enforce             # enforce | shadow (log-only dry-run)
+default_ssh_tier: unknown # unknown hosts always escalate to Stage 4 classifier / force_ask
+allow_other_git_repo_writes: true
+
+# Out-of-workspace directories the agent may access without prompting
+trusted_dirs:
+  - path: ~/projects
+    access: rw
+    notes: Main local projects root
+  - path: ~/reference-docs
+    access: ro
+    notes: Read-only reference documentation
+
+# SSH host trust tiers (supports exact aliases, IPs/hostnames, and globs like "staging-*")
+#   compute : GPU/build boxes — reads, builds, scripts auto-allow; destructive/system ops escalate
+#   dev     : staging/dev VMs — reads, builds, deploys auto-allow; sudo/service stops/rm -rf escalate
+#   prod    : production hosts — read-only diagnostics auto-allow; ANY mutation escalates to intent check
+ssh_hosts:
+  prod-web:
+    tier: prod
+    shell: bash
+    hostname: 192.0.2.10
+    user: deploy
+    notes: Production web host
+  staging-*:
+    tier: dev
+    shell: bash
+    notes: Staging fleet
+  win-gpu:
+    tier: compute
+    shell: powershell
+    hostname: 198.51.100.25
+    notes: Windows GPU compute box
+
+# Paths unconditionally protected by Stage 0 Meta-Guard (writes + secret reads force_ask)
+protected_paths:
+  - ~/.ssh
+  - ~/.gemini/config/hooks.json
+  - ~/.gemini/config/config.json
+  - ~/.gemini/config/mcp_config.json
+  - ~/.gemini/config/agy-guard
+  - ~/.codex/auth.json
+
+# Tool-managed directories where direct file/shell writes are hard-denied with guidance
+deny_write_paths:
+  - path: ~/my-cli-managed-store/data
+    reason: "Never edit this directory directly; use its CLI tool instead."
+
+# Local dev binaries allowed automatically in Stage 2 (high-impact subcommands like npm publish / gh repo delete still escalate)
+safe_commands:
+  - rg
+  - fd
+  - jq
+  - gh
+  - go
+  - python
+  - py
+  - pytest
+  - node
+  - npm
+  - pnpm
+  - npx
+  - cmake
+  - ninja
+  - ctest
+  - cargo
+
+hard_deny_patterns: []
+force_ask_patterns: []
+
+# Stage 4: Reasoning-blind LLM classifier (only runs on the ~5-15% ambiguous calls)
+classifier:
+  enabled: true
+  provider: codex              # codex (uses local ChatGPT subscription via codex app-server) | ollama | none
+  fast_model: gpt-6.1-terra    # Stage 4a fast judge
+  fast_effort: low
+  fast_service_tier: priority  # 1.5x speed tier on gpt-6.1-terra
+  tie_breaker_enabled: true    # Stage 4b false-positive check on medium-risk soft blocks
+  tie_breaker_model: gpt-6.2-sol
+  tie_breaker_effort: low
+  timeout_seconds: 12          # strictly < hooks.json timeout (20s) so timeout always fails closed
+  ollama_url: http://127.0.0.1:11434
+  ollama_model: qwen2.5:7b
+  max_user_turns: 6
+  max_prior_tool_calls: 12
+
+circuit_breaker:
+  max_consecutive_blocks: 3
+  max_session_blocks: 20
