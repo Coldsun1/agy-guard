@@ -22,8 +22,28 @@ Every tool call passes through five stages:
 1. **Stage 0, meta-guard and hard denies.** Blocks direct writes and secret reads on `~/.gemini/config/hooks.json`, `~/.gemini/config/agy-guard/`, Antigravity settings, `~/.ssh` keys, and browser credential stores. Blocks agents from disabling the guard through `agy-guard mode` or `agy-guard stop`. Hard-denies writes to any path in `deny_write_paths`. Hard-denies pipe-to-shell commands (`curl | bash`, `irm | iex`), catastrophic recursive deletes (`rm -rf /`, `ri -Recurse -Force C:\`), disk and registry wipes, PowerShell `-EncodedCommand`, direct .NET destructive calls (`[System.IO.File]::Delete`, `[IO.File]::WriteAllText`), and force-pushes to `main`, `master`, or `prod`.
 2. **Stage 1, dual-shell AST parsing.** A warm background `powershell.exe` worker calls .NET `Parser::ParseInput` to parse Windows PowerShell 5.1 commands in 2 to 5 milliseconds. It resolves aliases such as `ri`, `iex`, and `irm`. Pure-Go `mvdan.cc/sh/v3/syntax` parses POSIX and Bash commands. The unwrapper walks nested `ssh`, `scp`, `rsync`, `bash -c`, `powershell -c`, `powershell -EncodedCommand`, `cmd /c`, `wsl`, `docker exec`, `sudo`, `env`, and `timeout` calls. It picks Bash or PowerShell parsing for each SSH host from `policy.yaml`. It also scans inline `python -c` and `node -e` code for file deletion, subprocess execution, network requests, and credential paths.
 3. **Stage 2, deterministic policy engine.** Reads `~/.gemini/config/agy-guard/policy.yaml` and hot-reloads whenever the file changes. Checks every decomposed command atom against `trusted_dirs`, `ssh_hosts` tiers (`compute`, `dev`, `prod`), and `safe_commands`. Resolves 85 to 90 percent of tool calls in under 60 milliseconds with zero LLM calls.
-4. **Stage 3, session taint tracking and circuit breaker.** Tracks `read_secrets` and `untrusted_web` taints per conversation ID. After a conversation reads a `.env` or key file, later outbound SSH and HTTP calls escalate for exfiltration review even on hosts that normally fast-allow. Trips a `force_ask` circuit breaker after 3 consecutive blocks or 20 total blocks in one session. Matches `PostToolUse` events against prior `force_ask` IDs to log which prompts you approved.
-5. **Stage 4, reasoning-blind LLM classifier.** Runs only on ambiguous calls such as production SSH mutations, unknown SSH hosts, external file writes, or tainted outbound traffic. Reads only `USER_EXPLICIT` messages and compact prior tool-call signatures from Antigravity's `transcript.jsonl`. It drops tool outputs and model reasoning so untrusted text cannot inject instructions into the classifier. By default, a warm local `codex app-server --listen stdio://` runs `gpt-6.1-terra` on the `priority` speed tier for Stage 4a and `gpt-6.2-sol` as an optional Stage 4b tie-breaker on medium-risk soft blocks.
+4. **Stage 3, session grants, taint tracking, and circuit breaker.** Tracks `read_secrets` and `untrusted_web` taints per conversation ID. After a conversation reads a `.env` or key file, later outbound SSH and HTTP calls escalate for exfiltration review even on hosts that normally fast-allow. Matches `PostToolUse` events against prior `force_ask` IDs to detect approvals and mint temporary conversation-scoped session grants so matching follow-up calls fast-allow without repeat prompts. Trips a `force_ask` circuit breaker after 3 consecutive blocks or 20 total blocks in one session.
+5. **Stage 4, reasoning-blind LLM classifier.** Runs only on ambiguous calls such as production SSH mutations, unknown SSH hosts, external file writes, or tainted outbound traffic. Reads only `USER_EXPLICIT` messages, compact prior tool-call signatures, and active session grants for the current conversation from Antigravity's `transcript.jsonl` and daemon state. It drops tool outputs and model reasoning so untrusted text cannot inject instructions into the classifier. By default, a warm local `codex app-server --listen stdio://` runs `gpt-6.1-terra` on the `priority` speed tier for Stage 4a and `gpt-6.2-sol` as an optional Stage 4b tie-breaker on medium-risk soft blocks.
+
+### Session grants
+
+When you approve a `force_ask` prompt in Antigravity, `PostToolUse` notifies the `agy-guard` daemon with the same tool call ID. The daemon mints a narrow permission grant scoped to that single conversation ID and kept in memory only. Matching follow-up calls in the same conversation fast-allow in under 10 milliseconds with zero classifier calls.
+
+Session grants cover five scopes:
+
+- **External directory writes (`dir_write`).** Approving an edit or non-destructive file write outside your workspace grants write access to the enclosing skill or project folder if a marker file (`SKILL.md`, `.git`, `go.mod`, `package.json`, `pyproject.toml`, `Cargo.toml`, or `CMakeLists.txt`) exists within 3 parent levels, or to the immediate parent folder. Files directly inside a drive root, `$HOME`, `Desktop`, `Documents`, `Downloads`, or top-level skill containers narrow to that exact file path only.
+- **Unknown SSH host reads (`ssh_readonly`).** Approving a read-only command on an unconfigured SSH host grants read-only diagnostics on that exact host. Mutations on that host still escalate.
+- **Non-destructive SSH commands (`ssh_cmd`).** Approving a non-destructive remote command on a configured host, such as `docker compose restart`, `systemctl restart`, or `scp` upload, grants that `(host, binary, subcommand)` tuple. Destructive verbs such as `rm`, `down`, `stop`, `disable`, `reboot`, `shutdown`, `iptables`, and `dd` never mint grants.
+- **Local commands (`local_cmd`).** Approving a non-force `git push` or a non-destructive unclassified local binary grants that `(binary, subcommand)` tuple. Force flags and destructive subcommands still escalate.
+- **Mutating MCP tools (`mcp_tool`).** Approving a non-destructive MCP call grants that exact `(server, tool)` pair.
+
+Five rules limit grant scope:
+
+- Stage 0 meta-guard prompts, `deny_write_paths`, read-only trusted directories, sensitive files, OS system paths, and `critical` risk verdicts never mint grants.
+- Compound shell commands fast-allow only when every non-safe command atom matches an active grant, so chaining an unapproved command still escalates.
+- Active `read_secrets` taint suspends SSH session grants and routes the call back to Stage 4.
+- Grants are isolated by conversation ID, expire after `session_grants.ttl_minutes` of idle time, 240 minutes by default, and clear automatically when the daemon stops.
+- Configure `session_grants` in `policy.yaml` with `enabled`, `ttl_minutes`, and `max_grants_per_session`, or inspect and revoke grants live with `agy-guard grants` and `agy-guard grants clear`.
 
 ### Fail-closed behavior
 
@@ -105,9 +125,11 @@ Edit the `classifier` block in `~/.gemini/config/agy-guard/policy.yaml` to selec
 ## Daily CLI commands
 
 ```powershell
-agy-guard status                                             # Print daemon, mode, and classifier health
+agy-guard status                                             # Print daemon, mode, grants, and classifier health
 agy-guard tail -f                                            # Stream live decisions and latencies
 agy-guard review                                             # List recent approved prompts and rule suggestions
+agy-guard grants                                             # List active conversation-scoped session grants
+agy-guard grants clear                                       # Revoke all active session grants immediately
 agy-guard test "ssh prod-server 'docker ps && df -h'"        # Dry-run a command (see PowerShell quoting note)
 agy-guard ssh sync                                           # Import new hosts from ~/.ssh/config
 agy-guard ssh add new-box --tier dev --shell bash            # Register a new server
@@ -130,6 +152,10 @@ The command ran inside Antigravity's terminal sandbox, which has no outbound net
 ### `install.ps1` fails with `Access to the path ... is denied`
 
 Either `install.ps1` ran inside Antigravity's terminal sandbox, or an existing `agy-guard.exe` daemon still holds a file lock on the executable. Run `agy-guard stop` first, then run `.\scripts\install.ps1` in a normal PowerShell window. If the daemon does not exit, run `Stop-Process -Name agy-guard -Force`.
+
+### Windows Defender flags `agy-guard.exe` after building
+
+Windows Defender machine-learning signatures such as `Trojan:Win32/Bearfoos.A!ml` often flag locally compiled Go executables when symbols are stripped with `-ldflags="-s -w"`. `scripts/install.ps1` compiles with plain `go build` to preserve Go symbols and avoid this false positive. If Defender still quarantines a local build, rebuild with `.\scripts\install.ps1` or add `~/.gemini/config/agy-guard` as a local Windows Security exclusion.
 
 ### `read_file` or `write_file` fails on `policy.yaml`, `hooks.json`, or `audit.jsonl`
 

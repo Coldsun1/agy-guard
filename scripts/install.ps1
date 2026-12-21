@@ -21,7 +21,8 @@ if (Test-Path $BinPath) {
 
 Push-Location $RepoRoot
 try {
-    go build -ldflags="-s -w" -o $BinPath ./cmd/agy-guard
+    # Build without `-ldflags="-s -w"` to avoid Windows Defender ML false positives on stripped Go binaries.
+    go build -o $BinPath ./cmd/agy-guard
     if ($LASTEXITCODE -ne 0) { throw "go build failed" }
 } finally {
     Pop-Location

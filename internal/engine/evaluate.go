@@ -26,6 +26,7 @@ type EvalReport struct {
 	HostContext    string                    `json:"host_context,omitempty"`
 	PathZone       string                    `json:"path_zone,omitempty"`
 	Taints         []string                  `json:"taints,omitempty"`
+	SessionGrant   string                    `json:"session_grant,omitempty"`
 	Model          string                    `json:"model,omitempty"`
 	LatencyMS      int64                     `json:"latency_ms"`
 	Parsed         *ast.ParseResult          `json:"parsed,omitempty"`
@@ -56,6 +57,9 @@ func (e *Engine) EvaluatePreToolUse(ctx context.Context, in protocol.HookInput) 
 	pol := e.Watcher.Get()
 	kind := protocol.ClassifyTool(in.ToolCall.Name)
 	summary := summarizeToolCall(in.ToolCall, kind)
+	var parsed *ast.ParseResult
+	var r2 ruleEval
+	var postTaints []string
 
 	// Panic safety: NEVER panic out into Antigravity's fail-open hook runner.
 	defer func() {
@@ -89,7 +93,12 @@ func (e *Engine) EvaluatePreToolUse(ctx context.Context, in protocol.HookInput) 
 			}
 		}
 
-		e.State.RecordPreDecision(in.ConversationID, in.ToolCall.ID, in.ToolCall.Name, summary, rep.Rule, rep.EngineDecision)
+		var grantCandidate *SessionGrant
+		if effective == protocol.DecisionForceAsk || effective == protocol.DecisionAsk {
+			grantCandidate = buildGrantCandidate(in, kind, parsed, r2, rep.Stage, rep.Risk, postTaints, pol)
+		}
+
+		e.State.RecordPreDecision(in.ConversationID, in.ToolCall.ID, in.ToolCall.Name, summary, rep.Rule, rep.EngineDecision, effective, grantCandidate)
 		e.Audit.Log(audit.Entry{
 			Event:          "pre_tool_use",
 			Mode:           string(modeOf(pol)),
@@ -107,6 +116,7 @@ func (e *Engine) EvaluatePreToolUse(ctx context.Context, in protocol.HookInput) 
 			HostContext:    rep.HostContext,
 			PathZone:       rep.PathZone,
 			Taints:         rep.Taints,
+			SessionGrant:   rep.SessionGrant,
 			Model:          rep.Model,
 			LatencyMS:      rep.LatencyMS,
 			RawArgKeys:     sortedKeys(in.ToolCall.Args),
@@ -114,7 +124,6 @@ func (e *Engine) EvaluatePreToolUse(ctx context.Context, in protocol.HookInput) 
 	}()
 
 	// Stage 1: Dual-Shell AST Decomposition (for shell calls).
-	var parsed *ast.ParseResult
 	if kind == protocol.ToolShellExec {
 		cmdLine := in.ToolCall.CommandLine()
 		res := e.Analyzer.Analyze(cmdLine, ast.DialectPowerShell, pol)
@@ -136,9 +145,10 @@ func (e *Engine) EvaluatePreToolUse(ctx context.Context, in protocol.HookInput) 
 	taints := e.State.ActiveTaints(in.ConversationID)
 	rep.Taints = taints
 	e.State.ObserveTaint(in, kind, pol)
+	postTaints = e.State.ActiveTaints(in.ConversationID)
 
 	// Stage 2: Fast Deterministic Policy Engine (<1-5ms).
-	r2 := evaluateStage2Rules(in, kind, parsed, pol, taints)
+	r2 = evaluateStage2Rules(in, kind, parsed, pol, taints)
 	rep.HostContext = r2.hostContext
 	rep.PathZone = r2.pathZone
 	switch r2.outcome {
@@ -165,7 +175,22 @@ func (e *Engine) EvaluatePreToolUse(ctx context.Context, in protocol.HookInput) 
 		return rep
 	}
 
-	// Stage 3: Circuit Breaker before spending LLM calls on a wedged/looping agent.
+	// Stage 3a: Session-Scoped Permission Grants (ONLY after Stage 0 and Stage 2 ambiguous).
+	if pol != nil && pol.SessionGrants.Enabled {
+		if matched, ok := e.State.MatchGrant(in.ConversationID, pol.SessionGrants, func(grants []SessionGrant) ([]int, bool) {
+			return matchSessionGrants(in, kind, parsed, grants, postTaints, pol)
+		}); ok && matched != nil {
+			rep.EngineDecision = protocol.DecisionAllow
+			rep.Stage = "stage3_session_grant"
+			rep.Rule = "session_grant." + string(matched.Kind)
+			rep.Risk = "low"
+			rep.SessionGrant = matched.Description
+			rep.Reason = "Matched session grant: " + matched.Description
+			return rep
+		}
+	}
+
+	// Stage 3b: Circuit Breaker before spending LLM calls on a wedged/looping agent.
 	if pol != nil {
 		if tripped, msg := e.State.CheckCircuitBreaker(in.ConversationID, pol.CircuitBreaker); tripped {
 			rep.EngineDecision = protocol.DecisionForceAsk
@@ -212,6 +237,7 @@ func (e *Engine) EvaluatePreToolUse(ctx context.Context, in protocol.HookInput) 
 		HostTier:       hostTierOf(pol, r2.hostContext),
 		PathZone:       r2.pathZone,
 		Taints:         taints,
+		SessionGrants:  e.State.ActiveGrantDescriptions(in.ConversationID, pol.SessionGrants),
 		RuleHint:       r2.rule + ": " + r2.reason,
 		EditPreview:    extractEditPreview(in.ToolCall, kind),
 		Parsed:         parsed,
@@ -251,12 +277,21 @@ func (e *Engine) EvaluatePreToolUse(ctx context.Context, in protocol.HookInput) 
 	return rep
 }
 
-// ObservePostToolUse correlates user approvals after a force_ask and logs the observation.
+// ObservePostToolUse correlates user approvals after a force_ask, mints eligible
+// conversation-scoped session grants, and logs the observation.
 func (e *Engine) ObservePostToolUse(in protocol.HookInput) {
 	pol := e.Watcher.Get()
-	pending, approved := e.State.ObservePostTool(in.ConversationID, in.ToolCall.ID)
+	var grantCfg config.SessionGrantsConfig
+	if pol != nil {
+		grantCfg = pol.SessionGrants
+	}
+	pending, approved, minted := e.State.ObservePostTool(in.ConversationID, in.ToolCall.ID, grantCfg)
 	if !approved {
 		return
+	}
+	mintedDesc := ""
+	if minted != nil {
+		mintedDesc = minted.Description
 	}
 	e.Audit.Log(audit.Entry{
 		Event:          "post_tool_use",
@@ -270,6 +305,7 @@ func (e *Engine) ObservePostToolUse(in protocol.HookInput) {
 		EngineDec:      protocol.DecisionForceAsk,
 		Stage:          "post_observed",
 		Rule:           pending.Rule,
+		SessionGrant:   mintedDesc,
 		UserApproved:   true,
 	})
 }

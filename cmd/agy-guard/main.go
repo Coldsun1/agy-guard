@@ -39,6 +39,8 @@ func main() {
 		runTail(os.Args[2:])
 	case "review":
 		runReview(os.Args[2:])
+	case "grants":
+		runGrants(os.Args[2:])
 	case "ssh":
 		runSSH(os.Args[2:])
 	case "dir":
@@ -66,6 +68,7 @@ Commands:
   test "<cmd>" [flags]    Dry-run a command/tool call and inspect AST, rule, and verdict
   tail [-n 25] [-f]       Stream recent decisions from audit.jsonl
   review                  Show recent user-approved force_ask prompts & rule suggestions
+  grants [clear [convId]] List or revoke active conversation-scoped session grants
   ssh list|add|remove|sync  Manage SSH host tiers (compute|dev|prod) and shell dialects
   dir list|add|remove     Manage trusted out-of-workspace directories (rw|ro)
   mode [shadow|enforce]   Show or switch enforcement mode
@@ -260,7 +263,20 @@ func handleConn(conn net.Conn, token string, info ipc.DaemonInfo, started time.T
 				FastModel:       pol.Classifier.FastModel,
 				SSHHostCount:    len(pol.SSHHosts),
 				TrustedDirCount: len(pol.TrustedDirs),
+				ActiveGrants:    eng.State.ActiveGrantCount(pol.SessionGrants),
 			},
+		})
+	case "grants":
+		pol := eng.Watcher.Get()
+		writeRPC(conn, ipc.RPCResponse{
+			OK:     true,
+			Grants: eng.State.ListAllGrants(pol.SessionGrants),
+		})
+	case "grants_clear":
+		cleared := eng.State.ClearGrants(req.ConversationID)
+		writeRPC(conn, ipc.RPCResponse{
+			OK:      true,
+			Cleared: cleared,
 		})
 	case "shutdown":
 		writeRPC(conn, ipc.RPCResponse{OK: true})
@@ -371,6 +387,9 @@ func runTest(args []string) {
 	if rep.PathZone != "" {
 		fmt.Printf("Path Zone       : %s\n", rep.PathZone)
 	}
+	if rep.SessionGrant != "" {
+		fmt.Printf("Session Grant   : %s\n", rep.SessionGrant)
+	}
 	if rep.Model != "" {
 		fmt.Printf("Classifier Model: %s\n", rep.Model)
 	}
@@ -444,7 +463,11 @@ func printAuditEntry(e audit.Entry) {
 	if e.UserApproved {
 		tag = "USER_APPROVED"
 	}
-	fmt.Printf("[%s] %-18s %-14s %4dms | %-24s | %s\n", ts, tag, e.Stage, e.LatencyMS, e.Rule, e.Summary)
+	grantNote := ""
+	if e.SessionGrant != "" {
+		grantNote = fmt.Sprintf(" [grant: %s]", e.SessionGrant)
+	}
+	fmt.Printf("[%s] %-18s %-14s %4dms | %-24s | %s%s\n", ts, tag, e.Stage, e.LatencyMS, e.Rule, e.Summary, grantNote)
 }
 
 func runReview(args []string) {
@@ -650,6 +673,54 @@ func runStatus() {
 	fmt.Printf("Mode      : %s\n", st.Mode)
 	fmt.Printf("Policy    : %s (ssh_hosts=%d, trusted_dirs=%d)\n", st.PolicyPath, st.SSHHostCount, st.TrustedDirCount)
 	fmt.Printf("Classifier: %s (fast_model=%s)\n", st.ClassifierState, st.FastModel)
+	fmt.Printf("Grants    : %d active\n", st.ActiveGrants)
+}
+
+func runGrants(args []string) {
+	info, err := ipc.LoadDaemonInfo()
+	if err != nil {
+		fmt.Println("Daemon is not running (no active session grants).")
+		return
+	}
+	if len(args) > 0 && strings.EqualFold(args[0], "clear") {
+		convID := ""
+		if len(args) > 1 {
+			convID = args[1]
+		}
+		resp, err := ipc.Call(info, ipc.RPCRequest{Action: "grants_clear", ConversationID: convID}, 1*time.Second)
+		if err != nil || !resp.OK {
+			fmt.Fprintf(os.Stderr, "Failed to clear session grants: %v %s\n", err, resp.Error)
+			os.Exit(1)
+		}
+		if convID != "" {
+			fmt.Printf("Cleared %d session grant(s) for conversation %s.\n", resp.Cleared, convID)
+		} else {
+			fmt.Printf("Cleared %d active session grant(s) across all conversations.\n", resp.Cleared)
+		}
+		return
+	}
+
+	if len(args) > 0 && !strings.EqualFold(args[0], "list") {
+		fmt.Println("Usage: agy-guard grants [list | clear [conversationId]]")
+		os.Exit(1)
+	}
+
+	resp, err := ipc.Call(info, ipc.RPCRequest{Action: "grants"}, 1*time.Second)
+	if err != nil || !resp.OK {
+		fmt.Fprintf(os.Stderr, "Failed to query session grants: %v %s\n", err, resp.Error)
+		os.Exit(1)
+	}
+	if len(resp.Grants) == 0 {
+		fmt.Println("No active session grants.")
+		return
+	}
+	for _, cg := range resp.Grants {
+		fmt.Printf("Conversation %s (%d grant(s)):\n", cg.ConversationID, len(cg.Grants))
+		for _, g := range cg.Grants {
+			idle := time.Since(g.LastUsed).Round(time.Second)
+			fmt.Printf("  [%-12s] %-52s hits=%-3d idle=%s\n", g.Kind, g.Description, g.Hits, idle)
+		}
+	}
 }
 
 func runStop() {

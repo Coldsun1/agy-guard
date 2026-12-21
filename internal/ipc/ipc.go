@@ -28,17 +28,20 @@ type DaemonInfo struct {
 
 // RPCRequest is sent over localhost TCP from the thin agy-guard CLI shim to agy-guard daemon.
 type RPCRequest struct {
-	Token     string              `json:"token"`
-	Action    string              `json:"action"` // pre | post | status | shutdown
-	HookInput *protocol.HookInput `json:"hook_input,omitempty"`
+	Token          string              `json:"token"`
+	Action         string              `json:"action"` // pre | post | status | shutdown | grants | grants_clear
+	HookInput      *protocol.HookInput `json:"hook_input,omitempty"`
+	ConversationID string              `json:"conversation_id,omitempty"`
 }
 
 // RPCResponse is returned by agy-guard daemon.
 type RPCResponse struct {
-	OK     bool               `json:"ok"`
-	Error  string             `json:"error,omitempty"`
-	Report *engine.EvalReport `json:"report,omitempty"`
-	Status *DaemonStatus      `json:"status,omitempty"`
+	OK      bool                        `json:"ok"`
+	Error   string                      `json:"error,omitempty"`
+	Report  *engine.EvalReport          `json:"report,omitempty"`
+	Status  *DaemonStatus               `json:"status,omitempty"`
+	Grants  []engine.ConversationGrants `json:"grants,omitempty"`
+	Cleared int                         `json:"cleared,omitempty"`
 }
 
 // DaemonStatus reports runtime health for `agy-guard status`.
@@ -52,6 +55,7 @@ type DaemonStatus struct {
 	FastModel       string `json:"fast_model"`
 	SSHHostCount    int    `json:"ssh_host_count"`
 	TrustedDirCount int    `json:"trusted_dir_count"`
+	ActiveGrants    int    `json:"active_grants"`
 }
 
 func DaemonInfoPath() string {

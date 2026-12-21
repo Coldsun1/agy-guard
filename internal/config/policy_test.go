@@ -80,3 +80,35 @@ Host win-build-01
 		t.Fatalf("expected powershell heuristic for win-build-01, got %s", pol.SSHHosts["win-build-01"].Shell)
 	}
 }
+
+func TestLoadPolicySessionGrantsDefaultsAndExplicitDisable(t *testing.T) {
+	dir := t.TempDir()
+
+	// Legacy policy.yaml without a session_grants section must inherit Enabled=true and default TTL/cap.
+	legacyPath := filepath.Join(dir, "legacy.yaml")
+	legacyYAML := "version: 1\nmode: enforce\n"
+	if err := os.WriteFile(legacyPath, []byte(legacyYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	legacyPol, err := LoadPolicy(legacyPath)
+	if err != nil {
+		t.Fatalf("LoadPolicy legacy failed: %v", err)
+	}
+	if !legacyPol.SessionGrants.Enabled || legacyPol.SessionGrants.TTLMinutes != 240 || legacyPol.SessionGrants.MaxGrantsPerSession != 32 {
+		t.Fatalf("expected legacy policy to inherit default session_grants, got %+v", legacyPol.SessionGrants)
+	}
+
+	// Explicit enabled: false must be respected.
+	disabledPath := filepath.Join(dir, "disabled.yaml")
+	disabledYAML := "version: 1\nmode: enforce\nsession_grants:\n  enabled: false\n  ttl_minutes: 60\n"
+	if err := os.WriteFile(disabledPath, []byte(disabledYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	disabledPol, err := LoadPolicy(disabledPath)
+	if err != nil {
+		t.Fatalf("LoadPolicy disabled failed: %v", err)
+	}
+	if disabledPol.SessionGrants.Enabled || disabledPol.SessionGrants.TTLMinutes != 60 || disabledPol.SessionGrants.MaxGrantsPerSession != 32 {
+		t.Fatalf("unexpected disabled session_grants: %+v", disabledPol.SessionGrants)
+	}
+}

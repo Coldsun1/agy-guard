@@ -1,0 +1,532 @@
+package engine
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"agy-guard/internal/classifier"
+	"agy-guard/internal/config"
+	"agy-guard/internal/protocol"
+)
+
+// isolateTempDir redirects TMP/TEMP to a dedicated subdir so sibling directories created
+// inside t.TempDir() are classified as ZoneExternal instead of ZoneTemp.
+func isolateTempDir(t *testing.T) string {
+	t.Helper()
+	base := t.TempDir()
+	fakeTmp := filepath.Join(base, "fake-tmp")
+	if err := os.MkdirAll(fakeTmp, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMP", fakeTmp)
+	t.Setenv("TEMP", fakeTmp)
+	return base
+}
+
+func TestSessionGrantExternalSkillRootAndSiblingFastAllow(t *testing.T) {
+	base := isolateTempDir(t)
+	cls := &stubClassifier{verdict: classifier.Verdict{Verdict: "ask", Risk: "medium", Category: "external_edit", Reason: "confirm external edit", Model: "stub"}}
+	fx := newTestFixture(t, cls)
+	defer fx.cleanup()
+
+	skillRoot := filepath.Join(base, "ext-skills", "sample-skill")
+	scriptsDir := filepath.Join(skillRoot, "scripts")
+	otherSkillDir := filepath.Join(base, "ext-skills", "other-skill")
+	if err := os.MkdirAll(scriptsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(otherSkillDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillRoot, "SKILL.md"), []byte("# skill"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	conv := "conv-skill-grant"
+	in1 := protocol.HookInput{
+		ConversationID: conv,
+		WorkspacePaths: []string{fx.wsDir},
+		Cwd:            fx.wsDir,
+		LastUserInput:  "fix script bug",
+		ToolCall: protocol.ToolCall{
+			ID:   "call-1",
+			Name: "edit_file",
+			Args: map[string]interface{}{"Path": filepath.Join(scriptsDir, "convert.py"), "Target": "a", "Replacement": "b"},
+		},
+	}
+
+	// 1. First external edit prompts via Stage 4.
+	r1 := fx.eng.EvaluatePreToolUse(context.Background(), in1)
+	if r1.Output.Decision != protocol.DecisionForceAsk || cls.calls != 1 {
+		t.Fatalf("expected initial external edit to force_ask via LLM, got dec=%s stage=%s calls=%d", r1.Output.Decision, r1.Stage, cls.calls)
+	}
+
+	// 2. User approves -> PostToolUse mints dir_write grant rooted at sample-skill/.
+	fx.eng.ObservePostToolUse(in1)
+	grants := fx.eng.State.ListAllGrants(fx.eng.Watcher.Get().SessionGrants)
+	if len(grants) != 1 || len(grants[0].Grants) != 1 {
+		t.Fatalf("expected 1 minted grant, got %+v", grants)
+	}
+	g := grants[0].Grants[0]
+	if g.Kind != GrantDirWrite || g.ExactFile || !strings.EqualFold(filepath.Clean(g.RootPath), filepath.Clean(skillRoot)) {
+		t.Fatalf("expected dir_write grant rooted at %s, got %+v", skillRoot, g)
+	}
+
+	// 3. Sibling edit inside same skill root fast-allows with 0 LLM calls.
+	in2 := in1
+	in2.ToolCall = protocol.ToolCall{
+		ID:   "call-2",
+		Name: "edit_file",
+		Args: map[string]interface{}{"Path": filepath.Join(scriptsDir, "helper.py"), "Target": "x", "Replacement": "y"},
+	}
+	r2 := fx.eng.EvaluatePreToolUse(context.Background(), in2)
+	if r2.Output.Decision != protocol.DecisionAllow || r2.Stage != "stage3_session_grant" || r2.Rule != "session_grant.dir_write" || cls.calls != 1 {
+		t.Fatalf("expected sibling edit to fast-allow via session grant, got dec=%s stage=%s rule=%s calls=%d", r2.Output.Decision, r2.Stage, r2.Rule, cls.calls)
+	}
+
+	// 4. Edit in a different skill folder must NOT match, escalates to Stage 4, and passes active grants into classifier request.
+	in3 := in1
+	in3.ToolCall = protocol.ToolCall{
+		ID:   "call-3",
+		Name: "edit_file",
+		Args: map[string]interface{}{"Path": filepath.Join(otherSkillDir, "unrelated.py"), "Target": "x", "Replacement": "y"},
+	}
+	r3 := fx.eng.EvaluatePreToolUse(context.Background(), in3)
+	if r3.Output.Decision != protocol.DecisionForceAsk || cls.calls != 2 {
+		t.Fatalf("expected unrelated skill edit to escalate, got dec=%s stage=%s calls=%d", r3.Output.Decision, r3.Stage, cls.calls)
+	}
+	if len(cls.lastReq.SessionGrants) != 1 || !strings.Contains(strings.ToLower(cls.lastReq.SessionGrants[0]), "sample-skill") {
+		t.Fatalf("expected active grant passed into Stage 4 request, got %+v", cls.lastReq.SessionGrants)
+	}
+
+	// 5. Sensitive .env file inside granted skill root MUST still be blocked by Stage 2!
+	inEnv := in1
+	inEnv.ToolCall = protocol.ToolCall{
+		ID:   "call-env",
+		Name: "write_file",
+		Args: map[string]interface{}{"Path": filepath.Join(skillRoot, ".env"), "Content": "SECRET=1"},
+	}
+	rEnv := fx.eng.EvaluatePreToolUse(context.Background(), inEnv)
+	if rEnv.Output.Decision != protocol.DecisionForceAsk || rEnv.Stage != "stage2_rules" {
+		t.Fatalf("expected .env write inside granted folder to still force_ask in stage2, got dec=%s stage=%s", rEnv.Output.Decision, rEnv.Stage)
+	}
+}
+
+func TestSessionGrantBroadRootNarrowsToExactFile(t *testing.T) {
+	cls := &stubClassifier{verdict: classifier.Verdict{Verdict: "ask", Risk: "medium", Category: "external_edit", Reason: "ask", Model: "stub"}}
+	fx := newTestFixture(t, cls)
+	defer fx.cleanup()
+
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		t.Skip("no user home dir")
+	}
+
+	// Direct files in broad roots must ALWAYS narrow to exactFile=true.
+	broadPaths := []string{
+		filepath.Join(home, "notes.txt"),
+		filepath.Join(home, "Desktop", "report.md"),
+		filepath.Join(home, "Documents", "plan.txt"),
+		filepath.Join(home, "Downloads", "scratch.txt"),
+		filepath.Join(home, ".claude", "skills", "stray.py"),
+		`C:\top-level.txt`,
+	}
+	for _, p := range broadPaths {
+		root, exact := computeGrantRoot(p)
+		if !exact || !strings.EqualFold(filepath.Clean(root), filepath.Clean(p)) {
+			t.Fatalf("expected broad root path %s to narrow to exact file, got root=%s exact=%v", p, root, exact)
+		}
+	}
+
+	// End-to-end: approving $HOME\notes.txt must NOT grant $HOME\other.txt.
+	conv := "conv-home-exact"
+	notesPath := filepath.Join(home, "agy_guard_test_notes.txt")
+	otherPath := filepath.Join(home, "agy_guard_test_other.txt")
+	in1 := protocol.HookInput{
+		ConversationID: conv,
+		WorkspacePaths: []string{fx.wsDir},
+		Cwd:            fx.wsDir,
+		ToolCall:       protocol.ToolCall{ID: "h1", Name: "write_file", Args: map[string]interface{}{"Path": notesPath, "Content": "hi"}},
+	}
+	r1 := fx.eng.EvaluatePreToolUse(context.Background(), in1)
+	if r1.Output.Decision != protocol.DecisionForceAsk {
+		t.Fatalf("expected force_ask on $HOME file, got %s", r1.Output.Decision)
+	}
+	fx.eng.ObservePostToolUse(in1)
+
+	// Same exact file fast-allows.
+	inSame := in1
+	inSame.ToolCall = protocol.ToolCall{ID: "h2", Name: "edit_file", Args: map[string]interface{}{"Path": notesPath, "Target": "hi", "Replacement": "bye"}}
+	rSame := fx.eng.EvaluatePreToolUse(context.Background(), inSame)
+	if rSame.Output.Decision != protocol.DecisionAllow || rSame.Stage != "stage3_session_grant" {
+		t.Fatalf("expected exact-file repeat to fast-allow, got dec=%s stage=%s", rSame.Output.Decision, rSame.Stage)
+	}
+
+	// Different file directly in $HOME must still escalate.
+	inOther := in1
+	inOther.ToolCall = protocol.ToolCall{ID: "h3", Name: "write_file", Args: map[string]interface{}{"Path": otherPath, "Content": "nope"}}
+	rOther := fx.eng.EvaluatePreToolUse(context.Background(), inOther)
+	if rOther.Output.Decision != protocol.DecisionForceAsk || rOther.Stage == "stage3_session_grant" {
+		t.Fatalf("expected sibling file in $HOME to escalate, got dec=%s stage=%s", rOther.Output.Decision, rOther.Stage)
+	}
+}
+
+func TestSessionGrantStage0CriticalAndROZonesNeverMint(t *testing.T) {
+	base := isolateTempDir(t)
+	cls := &stubClassifier{verdict: classifier.Verdict{Verdict: "ask", Risk: "critical", Category: "critical_op", Reason: "critical", Model: "stub"}}
+	fx := newTestFixture(t, cls)
+	defer fx.cleanup()
+
+	home, _ := os.UserHomeDir()
+	hooksPath := filepath.Join(home, ".gemini", "config", "hooks.json")
+	conv := "conv-no-mint"
+
+	cases := []struct {
+		name string
+		in   protocol.HookInput
+		dec  string
+	}{
+		{
+			name: "stage0 hooks.json",
+			in: protocol.HookInput{
+				ConversationID: conv, WorkspacePaths: []string{fx.wsDir}, Cwd: fx.wsDir,
+				ToolCall: protocol.ToolCall{ID: "s0-1", Name: "write_file", Args: map[string]interface{}{"Path": hooksPath, "Content": "{}"}},
+			},
+			dec: protocol.DecisionForceAsk,
+		},
+		{
+			name: "stage0 git force push main",
+			in: protocol.HookInput{
+				ConversationID: conv, WorkspacePaths: []string{fx.wsDir}, Cwd: fx.wsDir,
+				ToolCall: protocol.ToolCall{ID: "s0-2", Name: "run_command", Args: map[string]interface{}{"CommandLine": "git push --force origin main"}},
+			},
+			dec: protocol.DecisionForceAsk,
+		},
+		{
+			name: "stage0 deny_write_paths",
+			in: protocol.HookInput{
+				ConversationID: conv, WorkspacePaths: []string{fx.wsDir}, Cwd: fx.wsDir,
+				ToolCall: protocol.ToolCall{ID: "s0-3", Name: "write_file", Args: map[string]interface{}{"Path": filepath.Join(fx.managedDir, "x.txt"), "Content": "x"}},
+			},
+			dec: protocol.DecisionDeny,
+		},
+		{
+			name: "stage2 trusted_ro write",
+			in: protocol.HookInput{
+				ConversationID: conv, WorkspacePaths: []string{fx.wsDir}, Cwd: fx.wsDir,
+				ToolCall: protocol.ToolCall{ID: "s2-ro", Name: "write_file", Args: map[string]interface{}{"Path": filepath.Join(filepath.Dir(fx.managedDir), "readme.txt"), "Content": "x"}},
+			},
+			dec: protocol.DecisionForceAsk,
+		},
+		{
+			name: "stage4 critical risk external write",
+			in: protocol.HookInput{
+				ConversationID: conv, WorkspacePaths: []string{fx.wsDir}, Cwd: fx.wsDir,
+				ToolCall: protocol.ToolCall{ID: "s4-crit", Name: "write_file", Args: map[string]interface{}{"Path": filepath.Join(base, "ext-crit", "file.txt"), "Content": "x"}},
+			},
+			dec: protocol.DecisionForceAsk,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rep := fx.eng.EvaluatePreToolUse(context.Background(), tc.in)
+			if rep.Output.Decision != tc.dec {
+				t.Fatalf("got dec=%s want %s (stage=%s rule=%s)", rep.Output.Decision, tc.dec, rep.Stage, rep.Rule)
+			}
+			fx.eng.ObservePostToolUse(tc.in)
+			if cnt := fx.eng.State.ActiveGrantCount(fx.eng.Watcher.Get().SessionGrants); cnt != 0 {
+				t.Fatalf("%s MUST NOT mint any grant, got count=%d", tc.name, cnt)
+			}
+		})
+	}
+}
+
+func TestSessionGrantSSHProdCommandScopeAndDestructiveBlock(t *testing.T) {
+	cls := &stubClassifier{verdict: classifier.Verdict{Verdict: "ask", Risk: "high", Category: "prod_mutation", Reason: "prod mutation", Model: "stub"}}
+	fx := newTestFixture(t, cls)
+	defer fx.cleanup()
+
+	conv := "conv-ssh-prod"
+	inRestart := protocol.HookInput{
+		ConversationID: conv, WorkspacePaths: []string{fx.wsDir}, Cwd: fx.wsDir,
+		ToolCall: protocol.ToolCall{ID: "ssh-1", Name: "run_command", Args: map[string]interface{}{"CommandLine": `ssh prod-box "docker compose -f /srv/app/compose.yml restart web"`}},
+	}
+	r1 := fx.eng.EvaluatePreToolUse(context.Background(), inRestart)
+	if r1.Output.Decision != protocol.DecisionForceAsk || cls.calls != 1 {
+		t.Fatalf("expected initial prod restart to ask via LLM, got dec=%s calls=%d", r1.Output.Decision, cls.calls)
+	}
+	fx.eng.ObservePostToolUse(inRestart)
+
+	// Follow-up docker compose restart fast-allows.
+	inRestart2 := inRestart
+	inRestart2.ToolCall = protocol.ToolCall{ID: "ssh-2", Name: "run_command", Args: map[string]interface{}{"CommandLine": `ssh prod-box "cd /srv/app && docker compose restart worker"`}}
+	r2 := fx.eng.EvaluatePreToolUse(context.Background(), inRestart2)
+	if r2.Output.Decision != protocol.DecisionAllow || r2.Stage != "stage3_session_grant" || r2.Rule != "session_grant.ssh_cmd" || cls.calls != 1 {
+		t.Fatalf("expected follow-up docker compose restart to fast-allow, got dec=%s stage=%s rule=%s calls=%d", r2.Output.Decision, r2.Stage, r2.Rule, cls.calls)
+	}
+
+	// Destructive `docker compose down` must NOT match restart grant AND approving it must NOT mint a grant!
+	inDown := inRestart
+	inDown.ToolCall = protocol.ToolCall{ID: "ssh-3", Name: "run_command", Args: map[string]interface{}{"CommandLine": `ssh prod-box "docker compose down"`}}
+	r3 := fx.eng.EvaluatePreToolUse(context.Background(), inDown)
+	if r3.Output.Decision != protocol.DecisionForceAsk || cls.calls != 2 {
+		t.Fatalf("expected docker compose down to escalate, got dec=%s calls=%d", r3.Output.Decision, cls.calls)
+	}
+	fx.eng.ObservePostToolUse(inDown)
+	if cnt := fx.eng.State.ActiveGrantCount(fx.eng.Watcher.Get().SessionGrants); cnt != 1 {
+		t.Fatalf("approving destructive docker compose down must NOT mint a grant, got count=%d", cnt)
+	}
+}
+
+func TestSessionGrantCompoundShellSmugglingBlocked(t *testing.T) {
+	cls := &stubClassifier{verdict: classifier.Verdict{Verdict: "ask", Risk: "medium", Category: "review", Reason: "ask", Model: "stub"}}
+	fx := newTestFixture(t, cls)
+	defer fx.cleanup()
+
+	conv := "conv-smuggle"
+	// Approve non-force git push.
+	inPush := protocol.HookInput{
+		ConversationID: conv, WorkspacePaths: []string{fx.wsDir}, Cwd: fx.wsDir,
+		ToolCall: protocol.ToolCall{ID: "p1", Name: "run_command", Args: map[string]interface{}{"CommandLine": "git push origin feature-a"}},
+	}
+	if r := fx.eng.EvaluatePreToolUse(context.Background(), inPush); r.Output.Decision != protocol.DecisionForceAsk {
+		t.Fatalf("expected git push to ask first, got %s", r.Output.Decision)
+	}
+	fx.eng.ObservePostToolUse(inPush)
+
+	// Follow-up non-force git push fast-allows.
+	inPush2 := inPush
+	inPush2.ToolCall = protocol.ToolCall{ID: "p2", Name: "run_command", Args: map[string]interface{}{"CommandLine": "git push origin feature-b"}}
+	if r := fx.eng.EvaluatePreToolUse(context.Background(), inPush2); r.Output.Decision != protocol.DecisionAllow || r.Stage != "stage3_session_grant" {
+		t.Fatalf("expected non-force git push follow-up to fast-allow, got dec=%s stage=%s", r.Output.Decision, r.Stage)
+	}
+
+	// Force push to non-main branch MUST NOT match non-force git push grant.
+	inForce := inPush
+	inForce.ToolCall = protocol.ToolCall{ID: "p3", Name: "run_command", Args: map[string]interface{}{"CommandLine": "git push --force origin feature-b"}}
+	if r := fx.eng.EvaluatePreToolUse(context.Background(), inForce); r.Output.Decision != protocol.DecisionForceAsk {
+		t.Fatalf("expected force push to escalate despite non-force grant, got dec=%s stage=%s", r.Output.Decision, r.Stage)
+	}
+
+	// Compound smuggling: approved command chained with unapproved command MUST escalate.
+	inSmuggle := inPush
+	inSmuggle.ToolCall = protocol.ToolCall{ID: "p4", Name: "run_command", Args: map[string]interface{}{"CommandLine": "git push origin feature-b; unapproved_binary --run"}}
+	if r := fx.eng.EvaluatePreToolUse(context.Background(), inSmuggle); r.Output.Decision != protocol.DecisionForceAsk {
+		t.Fatalf("expected compound smuggling command to escalate, got dec=%s stage=%s", r.Output.Decision, r.Stage)
+	}
+
+	// SSH compound smuggling: approve prod restart, then chain `&& rm -rf /srv/app`.
+	inSSH := protocol.HookInput{
+		ConversationID: conv, WorkspacePaths: []string{fx.wsDir}, Cwd: fx.wsDir,
+		ToolCall: protocol.ToolCall{ID: "s1", Name: "run_command", Args: map[string]interface{}{"CommandLine": `ssh prod-box "docker compose restart web"`}},
+	}
+	fx.eng.EvaluatePreToolUse(context.Background(), inSSH)
+	fx.eng.ObservePostToolUse(inSSH)
+
+	inSSHSmuggle := inSSH
+	inSSHSmuggle.ToolCall = protocol.ToolCall{ID: "s2", Name: "run_command", Args: map[string]interface{}{"CommandLine": `ssh prod-box "docker compose restart web && rm -rf /srv/app"`}}
+	if r := fx.eng.EvaluatePreToolUse(context.Background(), inSSHSmuggle); r.Output.Decision != protocol.DecisionForceAsk {
+		t.Fatalf("expected SSH compound smuggling to escalate, got dec=%s stage=%s", r.Output.Decision, r.Stage)
+	}
+}
+
+func TestSessionGrantReadSecretsTaintSuspendsSSH(t *testing.T) {
+	cls := &stubClassifier{verdict: classifier.Verdict{Verdict: "ask", Risk: "high", Category: "ssh", Reason: "ask", Model: "stub"}}
+	fx := newTestFixture(t, cls)
+	defer fx.cleanup()
+
+	conv := "conv-taint-grant"
+	inSSH := protocol.HookInput{
+		ConversationID: conv, WorkspacePaths: []string{fx.wsDir}, Cwd: fx.wsDir,
+		ToolCall: protocol.ToolCall{ID: "t1", Name: "run_command", Args: map[string]interface{}{"CommandLine": `ssh prod-box "systemctl restart myapp"`}},
+	}
+	fx.eng.EvaluatePreToolUse(context.Background(), inSSH)
+	fx.eng.ObservePostToolUse(inSSH)
+
+	// Before secret read: fast-allows.
+	inSSH2 := inSSH
+	inSSH2.ToolCall = protocol.ToolCall{ID: "t2", Name: "run_command", Args: map[string]interface{}{"CommandLine": `ssh prod-box "systemctl restart myapp"`}}
+	if r := fx.eng.EvaluatePreToolUse(context.Background(), inSSH2); r.Output.Decision != protocol.DecisionAllow || r.Stage != "stage3_session_grant" {
+		t.Fatalf("expected SSH grant to allow before taint, got dec=%s stage=%s", r.Output.Decision, r.Stage)
+	}
+
+	// Read workspace .env -> sets read_secrets taint.
+	fx.eng.EvaluatePreToolUse(context.Background(), protocol.HookInput{
+		ConversationID: conv, WorkspacePaths: []string{fx.wsDir}, Cwd: fx.wsDir,
+		ToolCall: protocol.ToolCall{ID: "t3", Name: "read_file", Args: map[string]interface{}{"Path": filepath.Join(fx.wsDir, ".env")}},
+	})
+
+	// After secret read: SSH session grant MUST be suspended and escalate to Stage 4!
+	before := cls.calls
+	inSSH3 := inSSH
+	inSSH3.ToolCall = protocol.ToolCall{ID: "t4", Name: "run_command", Args: map[string]interface{}{"CommandLine": `ssh prod-box "systemctl restart myapp"`}}
+	rTainted := fx.eng.EvaluatePreToolUse(context.Background(), inSSH3)
+	if rTainted.Output.Decision != protocol.DecisionForceAsk || cls.calls != before+1 {
+		t.Fatalf("expected read_secrets taint to suspend SSH session grant, got dec=%s stage=%s calls=%d->%d", rTainted.Output.Decision, rTainted.Stage, before, cls.calls)
+	}
+}
+
+func TestSessionGrantCrossConversationIsolation(t *testing.T) {
+	base := isolateTempDir(t)
+	cls := &stubClassifier{verdict: classifier.Verdict{Verdict: "ask", Risk: "medium", Category: "ext", Reason: "ask", Model: "stub"}}
+	fx := newTestFixture(t, cls)
+	defer fx.cleanup()
+
+	extDir := filepath.Join(base, "ext-isolated")
+	if err := os.MkdirAll(extDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(extDir, "app.py")
+
+	inA := protocol.HookInput{
+		ConversationID: "conv-A", WorkspacePaths: []string{fx.wsDir}, Cwd: fx.wsDir,
+		ToolCall: protocol.ToolCall{ID: "a1", Name: "write_file", Args: map[string]interface{}{"Path": target, "Content": "v1"}},
+	}
+	fx.eng.EvaluatePreToolUse(context.Background(), inA)
+	fx.eng.ObservePostToolUse(inA)
+
+	// conv-B must NOT inherit conv-A's grant.
+	inB := protocol.HookInput{
+		ConversationID: "conv-B", WorkspacePaths: []string{fx.wsDir}, Cwd: fx.wsDir,
+		ToolCall: protocol.ToolCall{ID: "b1", Name: "write_file", Args: map[string]interface{}{"Path": target, "Content": "v2"}},
+	}
+	rB := fx.eng.EvaluatePreToolUse(context.Background(), inB)
+	if rB.Output.Decision != protocol.DecisionForceAsk || rB.Stage == "stage3_session_grant" {
+		t.Fatalf("conv-B must not inherit conv-A grant, got dec=%s stage=%s", rB.Output.Decision, rB.Stage)
+	}
+}
+
+func TestSessionGrantTTLExpiryClearAndShadowNoMint(t *testing.T) {
+	base := isolateTempDir(t)
+	cls := &stubClassifier{verdict: classifier.Verdict{Verdict: "ask", Risk: "medium", Category: "ext", Reason: "ask", Model: "stub"}}
+	fx := newTestFixture(t, cls)
+	defer fx.cleanup()
+
+	curTime := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	fx.eng.State.nowFunc = func() time.Time { return curTime }
+
+	extDir := filepath.Join(base, "ext-ttl")
+	if err := os.MkdirAll(extDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(extDir, "ttl.py")
+	conv := "conv-ttl"
+
+	in1 := protocol.HookInput{
+		ConversationID: conv, WorkspacePaths: []string{fx.wsDir}, Cwd: fx.wsDir,
+		ToolCall: protocol.ToolCall{ID: "ttl-1", Name: "write_file", Args: map[string]interface{}{"Path": target, "Content": "1"}},
+	}
+	fx.eng.EvaluatePreToolUse(context.Background(), in1)
+	fx.eng.ObservePostToolUse(in1)
+
+	// At +239m, still valid (default TTL = 240m).
+	curTime = curTime.Add(239 * time.Minute)
+	in2 := in1
+	in2.ToolCall = protocol.ToolCall{ID: "ttl-2", Name: "write_file", Args: map[string]interface{}{"Path": target, "Content": "2"}}
+	if r := fx.eng.EvaluatePreToolUse(context.Background(), in2); r.Output.Decision != protocol.DecisionAllow || r.Stage != "stage3_session_grant" {
+		t.Fatalf("expected grant valid at +239m, got dec=%s stage=%s", r.Output.Decision, r.Stage)
+	}
+
+	// Matching refreshed LastUsed; advance +241m past LastUsed -> must expire!
+	curTime = curTime.Add(241 * time.Minute)
+	in3 := in1
+	in3.ToolCall = protocol.ToolCall{ID: "ttl-3", Name: "write_file", Args: map[string]interface{}{"Path": target, "Content": "3"}}
+	if r := fx.eng.EvaluatePreToolUse(context.Background(), in3); r.Output.Decision != protocol.DecisionForceAsk || r.Stage == "stage3_session_grant" {
+		t.Fatalf("expected grant expired after +241m idle, got dec=%s stage=%s", r.Output.Decision, r.Stage)
+	}
+
+	// Re-approve, then verify ClearGrants revokes immediately.
+	fx.eng.ObservePostToolUse(in3)
+	if cleared := fx.eng.State.ClearGrants(conv); cleared != 1 {
+		t.Fatalf("expected 1 cleared grant, got %d", cleared)
+	}
+	in4 := in1
+	in4.ToolCall = protocol.ToolCall{ID: "ttl-4", Name: "write_file", Args: map[string]interface{}{"Path": target, "Content": "4"}}
+	if r := fx.eng.EvaluatePreToolUse(context.Background(), in4); r.Output.Decision != protocol.DecisionForceAsk {
+		t.Fatalf("expected cleared grant to escalate again, got dec=%s stage=%s", r.Output.Decision, r.Stage)
+	}
+
+	// Shadow mode never prompts user -> PostToolUse must NOT mint a grant.
+	pol := fx.eng.Watcher.Get()
+	pol.Mode = config.ModeShadow
+	inShadow := protocol.HookInput{
+		ConversationID: "conv-shadow", WorkspacePaths: []string{fx.wsDir}, Cwd: fx.wsDir,
+		ToolCall: protocol.ToolCall{ID: "sh-1", Name: "write_file", Args: map[string]interface{}{"Path": target, "Content": "s"}},
+	}
+	rSh := fx.eng.EvaluatePreToolUse(context.Background(), inShadow)
+	if rSh.Output.Decision != protocol.DecisionAllow {
+		t.Fatalf("expected shadow mode allow, got %s", rSh.Output.Decision)
+	}
+	fx.eng.ObservePostToolUse(inShadow)
+	if cnt := fx.eng.State.ActiveGrantCount(pol.SessionGrants); cnt != 0 {
+		t.Fatalf("shadow mode must never mint session grants, got count=%d", cnt)
+	}
+}
+
+func TestSessionGrantUnknownSSHReadOnlyMCPAndGrantsCLI(t *testing.T) {
+	cls := &stubClassifier{verdict: classifier.Verdict{Verdict: "ask", Risk: "medium", Category: "review", Reason: "ask", Model: "stub"}}
+	fx := newTestFixture(t, cls)
+	defer fx.cleanup()
+
+	conv := "conv-misc"
+
+	// 1. Unknown SSH host read-only approval -> grants read-only on that host, still escalates mutations.
+	inRO := protocol.HookInput{
+		ConversationID: conv, WorkspacePaths: []string{fx.wsDir}, Cwd: fx.wsDir,
+		ToolCall: protocol.ToolCall{ID: "u1", Name: "run_command", Args: map[string]interface{}{"CommandLine": `ssh mystery-box "ls -la && df -h"`}},
+	}
+	if r := fx.eng.EvaluatePreToolUse(context.Background(), inRO); r.Output.Decision != protocol.DecisionForceAsk {
+		t.Fatalf("expected unknown SSH read-only to ask first, got %s", r.Output.Decision)
+	}
+	fx.eng.ObservePostToolUse(inRO)
+
+	inRO2 := inRO
+	inRO2.ToolCall = protocol.ToolCall{ID: "u2", Name: "run_command", Args: map[string]interface{}{"CommandLine": `ssh mystery-box "journalctl -n 10"`}}
+	if r := fx.eng.EvaluatePreToolUse(context.Background(), inRO2); r.Output.Decision != protocol.DecisionAllow || r.Rule != "session_grant.ssh_readonly" {
+		t.Fatalf("expected follow-up unknown SSH read-only to fast-allow, got dec=%s rule=%s", r.Output.Decision, r.Rule)
+	}
+
+	inMut := inRO
+	inMut.ToolCall = protocol.ToolCall{ID: "u3", Name: "run_command", Args: map[string]interface{}{"CommandLine": `ssh mystery-box "touch /tmp/x"`}}
+	if r := fx.eng.EvaluatePreToolUse(context.Background(), inMut); r.Output.Decision != protocol.DecisionForceAsk {
+		t.Fatalf("expected mutation on unknown SSH host to escalate despite ssh_readonly grant, got dec=%s rule=%s", r.Output.Decision, r.Rule)
+	}
+
+	// 2. Mutating MCP tool approval -> grants exact (server, tool), escalates other tools.
+	inMCP := protocol.HookInput{
+		ConversationID: conv, WorkspacePaths: []string{fx.wsDir}, Cwd: fx.wsDir,
+		ToolCall: protocol.ToolCall{ID: "m1", Name: "call_mcp_tool", Args: map[string]interface{}{"ServerName": "crm", "ToolName": "update_note", "Arguments": map[string]interface{}{"id": 1}}},
+	}
+	if r := fx.eng.EvaluatePreToolUse(context.Background(), inMCP); r.Output.Decision != protocol.DecisionForceAsk {
+		t.Fatalf("expected mutating MCP tool to ask first, got %s", r.Output.Decision)
+	}
+	fx.eng.ObservePostToolUse(inMCP)
+
+	inMCP2 := inMCP
+	inMCP2.ToolCall = protocol.ToolCall{ID: "m2", Name: "call_mcp_tool", Args: map[string]interface{}{"ServerName": "crm", "ToolName": "update_note", "Arguments": map[string]interface{}{"id": 2}}}
+	if r := fx.eng.EvaluatePreToolUse(context.Background(), inMCP2); r.Output.Decision != protocol.DecisionAllow || r.Rule != "session_grant.mcp_tool" {
+		t.Fatalf("expected follow-up MCP tool to fast-allow, got dec=%s rule=%s", r.Output.Decision, r.Rule)
+	}
+
+	inMCPOther := inMCP
+	inMCPOther.ToolCall = protocol.ToolCall{ID: "m3", Name: "call_mcp_tool", Args: map[string]interface{}{"ServerName": "crm", "ToolName": "delete_order"}}
+	if r := fx.eng.EvaluatePreToolUse(context.Background(), inMCPOther); r.Output.Decision != protocol.DecisionForceAsk {
+		t.Fatalf("expected different MCP tool to escalate, got dec=%s rule=%s", r.Output.Decision, r.Rule)
+	}
+
+	// 3. Read-only `agy-guard grants` and tightening `agy-guard grants clear` fast-allow in Stage 2.
+	for _, cmd := range []string{"agy-guard grants", "agy-guard grants list", "agy-guard grants clear"} {
+		r := fx.eng.EvaluatePreToolUse(context.Background(), protocol.HookInput{
+			ConversationID: conv, WorkspacePaths: []string{fx.wsDir}, Cwd: fx.wsDir,
+			ToolCall: protocol.ToolCall{ID: "cli-" + cmd, Name: "run_command", Args: map[string]interface{}{"CommandLine": cmd}},
+		})
+		if r.Output.Decision != protocol.DecisionAllow || r.Stage != "stage2_rules" {
+			t.Fatalf("expected %q to fast-allow in stage2, got dec=%s stage=%s", cmd, r.Output.Decision, r.Stage)
+		}
+	}
+}

@@ -87,6 +87,14 @@ type CircuitBreakerConfig struct {
 	MaxSessionBlocks     int `yaml:"max_session_blocks"`     // default 20
 }
 
+// SessionGrantsConfig controls Codex-style per-conversation permission grants
+// minted automatically when the user approves a force_ask prompt (observed via PostToolUse).
+type SessionGrantsConfig struct {
+	Enabled             bool `yaml:"enabled"`
+	TTLMinutes          int  `yaml:"ttl_minutes"`            // default 240
+	MaxGrantsPerSession int  `yaml:"max_grants_per_session"` // default 32
+}
+
 // Policy is the root ~/.gemini/config/agy-guard/policy.yaml configuration.
 type Policy struct {
 	Version          int                      `yaml:"version"`
@@ -102,6 +110,7 @@ type Policy struct {
 	ForceAskPatterns []string                 `yaml:"force_ask_patterns"`
 	Classifier       ClassifierConfig         `yaml:"classifier"`
 	CircuitBreaker   CircuitBreakerConfig     `yaml:"circuit_breaker"`
+	SessionGrants    SessionGrantsConfig      `yaml:"session_grants"`
 }
 
 // DefaultInstallDir returns ~/.gemini/config/agy-guard.
@@ -197,6 +206,11 @@ func DefaultPolicy() *Policy {
 			MaxConsecutiveBlocks: 3,
 			MaxSessionBlocks:     20,
 		},
+		SessionGrants: SessionGrantsConfig{
+			Enabled:             true,
+			TTLMinutes:          240,
+			MaxGrantsPerSession: 32,
+		},
 	}
 }
 
@@ -207,8 +221,11 @@ func LoadPolicy(path string) (*Policy, error) {
 		return nil, err
 	}
 	p := DefaultPolicy()
-	// Replace default lists/maps if specified in YAML cleanly:
-	var raw Policy
+	// Pre-populate SessionGrants defaults so older policy.yaml files without a session_grants
+	// block inherit Enabled: true, while an explicit `enabled: false` in YAML still overrides it.
+	raw := Policy{
+		SessionGrants: p.SessionGrants,
+	}
 	if err := yaml.Unmarshal(b, &raw); err != nil {
 		return nil, fmt.Errorf("parse policy yaml %s: %w", path, err)
 	}
@@ -241,6 +258,12 @@ func LoadPolicy(path string) (*Policy, error) {
 	}
 	if raw.CircuitBreaker.MaxSessionBlocks <= 0 {
 		raw.CircuitBreaker.MaxSessionBlocks = 20
+	}
+	if raw.SessionGrants.TTLMinutes <= 0 {
+		raw.SessionGrants.TTLMinutes = 240
+	}
+	if raw.SessionGrants.MaxGrantsPerSession <= 0 {
+		raw.SessionGrants.MaxGrantsPerSession = 32
 	}
 	return &raw, nil
 }

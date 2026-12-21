@@ -470,6 +470,12 @@ func isAgyGuardMutatingCall(args []string) bool {
 	switch sub {
 	case "status", "tail", "review", "test":
 		return false
+	case "grants":
+		// Listing grants is read-only; clearing grants tightens permissions.
+		if len(args) == 1 || strings.EqualFold(args[1], "list") || strings.EqualFold(args[1], "clear") {
+			return false
+		}
+		return true
 	case "mode":
 		// Bare `agy-guard mode` only prints current mode; `agy-guard mode <val>` mutates.
 		return len(args) > 1

@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -13,14 +14,15 @@ import (
 // PendingPrompt records a tool call that agy-guard escalated to force_ask
 // so PostToolUse can detect when the user approved it.
 type PendingPrompt struct {
-	ToolCallID string
-	ToolName   string
-	Summary    string
-	Rule       string
-	CreatedAt  time.Time
+	ToolCallID     string
+	ToolName       string
+	Summary        string
+	Rule           string
+	GrantCandidate *SessionGrant
+	CreatedAt      time.Time
 }
 
-// SessionState holds per-conversation taint flags and circuit-breaker counters.
+// SessionState holds per-conversation taint flags, circuit-breaker counters, and session grants.
 type SessionState struct {
 	ConversationID    string
 	ReadSecrets       bool
@@ -29,6 +31,7 @@ type SessionState struct {
 	ConsecutiveBlocks int
 	TotalBlocks       int
 	PendingPrompts    map[string]PendingPrompt
+	Grants            []SessionGrant
 	LastSeen          time.Time
 }
 
@@ -36,10 +39,21 @@ type SessionState struct {
 type StateStore struct {
 	mu       sync.Mutex
 	sessions map[string]*SessionState
+	nowFunc  func() time.Time
 }
 
 func NewStateStore() *StateStore {
-	return &StateStore{sessions: map[string]*SessionState{}}
+	return &StateStore{
+		sessions: map[string]*SessionState{},
+		nowFunc:  time.Now,
+	}
+}
+
+func (s *StateStore) now() time.Time {
+	if s.nowFunc != nil {
+		return s.nowFunc()
+	}
+	return time.Now()
 }
 
 func (s *StateStore) getLocked(convID string) *SessionState {
@@ -54,7 +68,7 @@ func (s *StateStore) getLocked(convID string) *SessionState {
 		}
 		s.sessions[convID] = st
 	}
-	st.LastSeen = time.Now()
+	st.LastSeen = s.now()
 	return st
 }
 
@@ -126,45 +140,234 @@ func (s *StateStore) CheckCircuitBreaker(convID string, cfg config.CircuitBreake
 }
 
 // RecordPreDecision records block counts and pending force_ask prompts for PostToolUse correlation.
-func (s *StateStore) RecordPreDecision(convID, toolCallID, toolName, summary, rule, decision string) {
+// PendingPrompts and GrantCandidate are only stored when effectiveDecision actually prompts the user
+// (so shadow mode never fakes user approval or mints grants).
+func (s *StateStore) RecordPreDecision(convID, toolCallID, toolName, summary, rule, engineDecision, effectiveDecision string, grantCandidate *SessionGrant) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	st := s.getLocked(convID)
-	switch decision {
+	now := s.now()
+
+	switch engineDecision {
 	case protocol.DecisionAllow:
 		st.ConsecutiveBlocks = 0
-	case protocol.DecisionDeny:
+	case protocol.DecisionDeny, protocol.DecisionForceAsk, protocol.DecisionAsk:
 		st.ConsecutiveBlocks++
 		st.TotalBlocks++
-	case protocol.DecisionForceAsk, protocol.DecisionAsk:
-		st.ConsecutiveBlocks++
-		st.TotalBlocks++
-		if toolCallID != "" {
-			st.PendingPrompts[toolCallID] = PendingPrompt{
-				ToolCallID: toolCallID,
-				ToolName:   toolName,
-				Summary:    summary,
-				Rule:       rule,
-				CreatedAt:  time.Now(),
+	}
+
+	if (effectiveDecision == protocol.DecisionForceAsk || effectiveDecision == protocol.DecisionAsk) && toolCallID != "" {
+		// Prune stale pending prompts older than 1 hour.
+		staleCutoff := now.Add(-1 * time.Hour)
+		for id, pp := range st.PendingPrompts {
+			if pp.CreatedAt.Before(staleCutoff) {
+				delete(st.PendingPrompts, id)
 			}
+		}
+		var candCopy *SessionGrant
+		if grantCandidate != nil {
+			cp := *grantCandidate
+			candCopy = &cp
+		}
+		st.PendingPrompts[toolCallID] = PendingPrompt{
+			ToolCallID:     toolCallID,
+			ToolName:       toolName,
+			Summary:        summary,
+			Rule:           rule,
+			GrantCandidate: candCopy,
+			CreatedAt:      now,
 		}
 	}
 }
 
-// ObservePostTool checks whether toolCallID was previously force_ask'd (meaning the user approved it!).
-func (s *StateStore) ObservePostTool(convID, toolCallID string) (PendingPrompt, bool) {
+// ObservePostTool checks whether toolCallID was previously force_ask'd (meaning the user approved it),
+// and mints/refreshes any eligible conversation-scoped SessionGrant.
+func (s *StateStore) ObservePostTool(convID, toolCallID string, cfg config.SessionGrantsConfig) (PendingPrompt, bool, *SessionGrant) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	st := s.getLocked(convID)
 	st.ConsecutiveBlocks = 0
 	if toolCallID == "" {
-		return PendingPrompt{}, false
+		return PendingPrompt{}, false, nil
 	}
 	p, ok := st.PendingPrompts[toolCallID]
-	if ok {
-		delete(st.PendingPrompts, toolCallID)
+	if !ok {
+		return PendingPrompt{}, false, nil
 	}
-	return p, ok
+	delete(st.PendingPrompts, toolCallID)
+
+	var minted *SessionGrant
+	if cfg.Enabled && p.GrantCandidate != nil {
+		s.pruneExpiredGrantsLocked(st, cfg.TTLMinutes)
+		now := s.now()
+		cand := *p.GrantCandidate
+		cand.LastUsed = now
+
+		updated := false
+		for i := range st.Grants {
+			if st.Grants[i].Key == cand.Key {
+				st.Grants[i].LastUsed = now
+				st.Grants[i].Description = cand.Description
+				cp := st.Grants[i]
+				minted = &cp
+				updated = true
+				break
+			}
+		}
+		if !updated {
+			cand.GrantedAt = now
+			cand.Hits = 0
+			maxGrants := cfg.MaxGrantsPerSession
+			if maxGrants <= 0 {
+				maxGrants = 32
+			}
+			if len(st.Grants) >= maxGrants {
+				// Evict the least-recently-used grant.
+				oldestIdx := 0
+				for i := 1; i < len(st.Grants); i++ {
+					if st.Grants[i].LastUsed.Before(st.Grants[oldestIdx].LastUsed) {
+						oldestIdx = i
+					}
+				}
+				st.Grants = append(st.Grants[:oldestIdx], st.Grants[oldestIdx+1:]...)
+			}
+			st.Grants = append(st.Grants, cand)
+			cp := cand
+			minted = &cp
+		}
+	}
+	return p, true, minted
+}
+
+// MatchGrant runs matchFn over active, non-expired grants for convID and records usage hits on match.
+func (s *StateStore) MatchGrant(convID string, cfg config.SessionGrantsConfig, matchFn func(grants []SessionGrant) ([]int, bool)) (*SessionGrant, bool) {
+	if !cfg.Enabled {
+		return nil, false
+	}
+	if convID == "" {
+		convID = "_default"
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st, ok := s.sessions[convID]
+	if !ok {
+		return nil, false
+	}
+	s.pruneExpiredGrantsLocked(st, cfg.TTLMinutes)
+	if len(st.Grants) == 0 {
+		return nil, false
+	}
+	idxs, matched := matchFn(st.Grants)
+	if !matched || len(idxs) == 0 {
+		return nil, false
+	}
+	now := s.now()
+	for _, idx := range idxs {
+		if idx >= 0 && idx < len(st.Grants) {
+			st.Grants[idx].LastUsed = now
+			st.Grants[idx].Hits++
+		}
+	}
+	first := st.Grants[idxs[0]]
+	return &first, true
+}
+
+// ActiveGrantDescriptions returns human-readable descriptions of active session grants for Stage 4 context.
+func (s *StateStore) ActiveGrantDescriptions(convID string, cfg config.SessionGrantsConfig) []string {
+	if !cfg.Enabled {
+		return nil
+	}
+	if convID == "" {
+		convID = "_default"
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st, ok := s.sessions[convID]
+	if !ok {
+		return nil
+	}
+	s.pruneExpiredGrantsLocked(st, cfg.TTLMinutes)
+	if len(st.Grants) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(st.Grants))
+	for _, g := range st.Grants {
+		out = append(out, g.Description)
+	}
+	return out
+}
+
+// ListAllGrants returns active grants across all conversations for `agy-guard grants`.
+func (s *StateStore) ListAllGrants(cfg config.SessionGrantsConfig) []ConversationGrants {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []ConversationGrants
+	for convID, st := range s.sessions {
+		s.pruneExpiredGrantsLocked(st, cfg.TTLMinutes)
+		if len(st.Grants) == 0 {
+			continue
+		}
+		cp := make([]SessionGrant, len(st.Grants))
+		copy(cp, st.Grants)
+		out = append(out, ConversationGrants{
+			ConversationID: convID,
+			Grants:         cp,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].ConversationID < out[j].ConversationID
+	})
+	return out
+}
+
+// ActiveGrantCount returns the total number of active non-expired grants across all conversations.
+func (s *StateStore) ActiveGrantCount(cfg config.SessionGrantsConfig) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	total := 0
+	for _, st := range s.sessions {
+		s.pruneExpiredGrantsLocked(st, cfg.TTLMinutes)
+		total += len(st.Grants)
+	}
+	return total
+}
+
+// ClearGrants revokes active session grants for one conversation, or all conversations if convID is empty.
+func (s *StateStore) ClearGrants(convID string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if convID != "" {
+		st, ok := s.sessions[convID]
+		if !ok {
+			return 0
+		}
+		n := len(st.Grants)
+		st.Grants = nil
+		return n
+	}
+	total := 0
+	for _, st := range s.sessions {
+		total += len(st.Grants)
+		st.Grants = nil
+	}
+	return total
+}
+
+func (s *StateStore) pruneExpiredGrantsLocked(st *SessionState, ttlMinutes int) {
+	if len(st.Grants) == 0 {
+		return
+	}
+	if ttlMinutes <= 0 {
+		ttlMinutes = 240
+	}
+	cutoff := s.now().Add(-time.Duration(ttlMinutes) * time.Minute)
+	kept := st.Grants[:0]
+	for _, g := range st.Grants {
+		if g.LastUsed.After(cutoff) {
+			kept = append(kept, g)
+		}
+	}
+	st.Grants = kept
 }
 
 func appendUnique(list []string, item string) []string {

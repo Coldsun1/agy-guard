@@ -92,3 +92,9 @@ classifier:
 circuit_breaker:
   max_consecutive_blocks: 3
   max_session_blocks: 20
+
+# Conversation-scoped session grants minted automatically when you approve a non-Stage-0 prompt
+session_grants:
+  enabled: true
+  ttl_minutes: 240
+  max_grants_per_session: 32

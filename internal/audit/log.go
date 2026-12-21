@@ -28,6 +28,7 @@ type Entry struct {
 	HostContext    string   `json:"host_context,omitempty"`
 	PathZone       string   `json:"path_zone,omitempty"`
 	Taints         []string `json:"taints,omitempty"`
+	SessionGrant   string   `json:"session_grant,omitempty"`
 	Model          string   `json:"model,omitempty"`
 	LatencyMS      int64    `json:"latency_ms"`
 	UserApproved   bool     `json:"user_approved,omitempty"`
