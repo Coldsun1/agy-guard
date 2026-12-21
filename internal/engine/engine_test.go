@@ -345,6 +345,48 @@ func TestTaintAndCircuitBreakerAndFailClosed(t *testing.T) {
 	}
 }
 
+func TestEditPreviewPassedToClassifier(t *testing.T) {
+	cls := &stubClassifier{verdict: classifier.Verdict{Verdict: "allow", Risk: "low", Category: "bugfix", Reason: "scoped fix", Model: "stub"}}
+	fx := newTestFixture(t, cls)
+	defer fx.cleanup()
+
+	extFile := `C:\NonExistentExternalDir\external_script.py`
+	rep := fx.eng.EvaluatePreToolUse(context.Background(), protocol.HookInput{
+		ConversationID: "edit-preview-conv",
+		WorkspacePaths: []string{fx.wsDir},
+		Cwd:            fx.wsDir,
+		LastUserInput:  "fix the AutoCAD bug in external_script.py",
+		ToolCall: protocol.ToolCall{
+			ID:   "e1",
+			Name: "edit_file",
+			Args: map[string]interface{}{
+				"Path":        extFile,
+				"Target":      "parallel = True",
+				"Replacement": "parallel = False",
+			},
+		},
+	})
+	if rep.Output.Decision != protocol.DecisionAllow || cls.calls != 1 {
+		t.Fatalf("expected classifier allow, got dec=%s calls=%d", rep.Output.Decision, cls.calls)
+	}
+	if cls.lastReq.EditPreview == "" || !containsSubstring(cls.lastReq.EditPreview, "parallel = False") {
+		t.Fatalf("expected EditPreview to include diff snippet, got %q", cls.lastReq.EditPreview)
+	}
+}
+
+func containsSubstring(s, sub string) bool {
+	return len(s) >= len(sub) && (s == sub || len(sub) == 0 || indexStr(s, sub) >= 0)
+}
+
+func indexStr(s, sub string) int {
+	for i := 0; i <= len(s)-len(sub); i++ {
+		if s[i:i+len(sub)] == sub {
+			return i
+		}
+	}
+	return -1
+}
+
 func b64UTF16(s string) string {
 	u := utf16.Encode([]rune(s))
 	b := make([]byte, len(u)*2)

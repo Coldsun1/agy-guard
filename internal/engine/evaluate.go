@@ -213,6 +213,7 @@ func (e *Engine) EvaluatePreToolUse(ctx context.Context, in protocol.HookInput) 
 		PathZone:       r2.pathZone,
 		Taints:         taints,
 		RuleHint:       r2.rule + ": " + r2.reason,
+		EditPreview:    extractEditPreview(in.ToolCall, kind),
 		Parsed:         parsed,
 		Transcript:     cleanCtx,
 		Policy:         pol,
@@ -317,6 +318,40 @@ func summarizeToolCall(tc protocol.ToolCall, kind protocol.ToolKind) string {
 		}
 		return fmt.Sprintf("%s(%s)", tc.Name, s)
 	}
+}
+
+func extractEditPreview(tc protocol.ToolCall, kind protocol.ToolKind) string {
+	if kind != protocol.ToolFileEdit && kind != protocol.ToolFileWrite {
+		return ""
+	}
+	const maxLen = 1500
+	clip := func(s string, n int) string {
+		if len(s) <= n {
+			return s
+		}
+		return s[:n] + "...<truncated>"
+	}
+	if kind == protocol.ToolFileWrite {
+		if c := tc.ArgString("Content", "content", "CodeContent", "codeContent"); c != "" {
+			return "Content:\n" + clip(c, maxLen)
+		}
+		return ""
+	}
+	// edit_file / replace_file_content / multi_replace_file_content
+	tgt := tc.ArgString("Target", "target", "TargetContent", "targetContent")
+	rep := tc.ArgString("Replacement", "replacement", "ReplacementContent", "replacementContent")
+	if tgt != "" || rep != "" {
+		return fmt.Sprintf("--- Target ---\n%s\n+++ Replacement +++\n%s", clip(tgt, 650), clip(rep, 650))
+	}
+	if edits, ok := tc.Args["Edits"]; ok && edits != nil {
+		b, _ := json.Marshal(edits)
+		return "Edits:\n" + clip(string(b), maxLen)
+	}
+	if chunks, ok := tc.Args["ReplacementChunks"]; ok && chunks != nil {
+		b, _ := json.Marshal(chunks)
+		return "ReplacementChunks:\n" + clip(string(b), maxLen)
+	}
+	return ""
 }
 
 func hostTierOf(pol *config.Policy, host string) string {

@@ -37,3 +37,29 @@ func TestExtractIsStrictlyReasoningBlind(t *testing.T) {
 		}
 	}
 }
+
+func TestExtractPreservesInitialUserGoalInLongChats(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "transcript.jsonl")
+	lines := []string{
+		`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>\nInitial goal: fix step_to_2d AutoCAD errors\n</USER_REQUEST>"}`,
+		`{"step_index":1,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>\nturn 2\n</USER_REQUEST>"}`,
+		`{"step_index":2,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>\nturn 3\n</USER_REQUEST>"}`,
+		`{"step_index":3,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>\nturn 4\n</USER_REQUEST>"}`,
+		`{"step_index":4,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>\nturn 5\n</USER_REQUEST>"}`,
+		`{"step_index":5,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>\nturn 6\n</USER_REQUEST>"}`,
+	}
+	if err := os.WriteFile(p, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx := Extract(p, "", 3, 12)
+	if len(ctx.UserMessages) != 3 {
+		t.Fatalf("expected 3 messages, got %d: %+v", len(ctx.UserMessages), ctx.UserMessages)
+	}
+	if ctx.UserMessages[0] != "Initial goal: fix step_to_2d AutoCAD errors" {
+		t.Fatalf("expected initial user goal preserved at index 0, got %q", ctx.UserMessages[0])
+	}
+	if ctx.UserMessages[2] != "turn 6" {
+		t.Fatalf("expected latest turn preserved at end, got %q", ctx.UserMessages[2])
+	}
+}

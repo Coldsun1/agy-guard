@@ -69,7 +69,7 @@ func Extract(transcriptPath, fallbackLastUserInput string, maxUserTurns, maxPrio
 				if step.Source == "USER_EXPLICIT" && step.Type == "USER_INPUT" {
 					msg := cleanUserMessage(step.Content)
 					if msg != "" {
-						ctx.UserMessages = append(ctx.UserMessages, truncate(msg, 1200))
+						ctx.UserMessages = append(ctx.UserMessages, truncate(msg, 1500))
 					}
 					continue
 				}
@@ -89,13 +89,22 @@ func Extract(transcriptPath, fallbackLastUserInput string, maxUserTurns, maxPrio
 
 	// Ensure fallbackLastUserInput is represented if transcript wasn't flushed yet.
 	if fallback := cleanUserMessage(fallbackLastUserInput); fallback != "" {
-		if len(ctx.UserMessages) == 0 || ctx.UserMessages[len(ctx.UserMessages)-1] != truncate(fallback, 1200) {
-			ctx.UserMessages = append(ctx.UserMessages, truncate(fallback, 1200))
+		fb := truncate(fallback, 1500)
+		if len(ctx.UserMessages) == 0 || ctx.UserMessages[len(ctx.UserMessages)-1] != fb {
+			ctx.UserMessages = append(ctx.UserMessages, fb)
 		}
 	}
 
+	// Preserve the initial user goal (message #1) plus the most recent turns so long chats
+	// never lose the overall task context.
 	if len(ctx.UserMessages) > maxUserTurns {
-		ctx.UserMessages = ctx.UserMessages[len(ctx.UserMessages)-maxUserTurns:]
+		if maxUserTurns >= 2 {
+			first := ctx.UserMessages[0]
+			tail := ctx.UserMessages[len(ctx.UserMessages)-(maxUserTurns-1):]
+			ctx.UserMessages = append([]string{first}, tail...)
+		} else {
+			ctx.UserMessages = ctx.UserMessages[len(ctx.UserMessages)-maxUserTurns:]
+		}
 	}
 	if len(ctx.PriorToolCalls) > maxPriorTools {
 		ctx.PriorToolCalls = ctx.PriorToolCalls[len(ctx.PriorToolCalls)-maxPriorTools:]
