@@ -519,8 +519,8 @@ func checkAtomCatastrophic(atom ast.Atom, cwd string, ws []string, pol *config.P
 		}
 	}
 
-	// Destructive SQL inside CLI clients or inline strings.
-	if sqlDestructiveRe.MatchString(atom.Raw) || sqlDeleteNoWhere.MatchString(atom.Raw) {
+	// Destructive SQL inside CLI clients or inline strings (skip read-only code search commands like rg/grep/git grep).
+	if !isSearchInspectAtom(atom) && (sqlDestructiveRe.MatchString(atom.Raw) || sqlDeleteNoWhere.MatchString(atom.Raw)) {
 		return stageResult{
 			decided: true,
 			verdict: protocol.DecisionForceAsk,
@@ -612,6 +612,25 @@ func isReadOnlyVerb(bin string) bool {
 	switch bin {
 	case "cat", "get-content", "type", "head", "tail", "less", "more":
 		return true
+	}
+	return false
+}
+
+func isSearchInspectAtom(atom ast.Atom) bool {
+	switch atom.Binary {
+	case "rg", "grep", "egrep", "fgrep", "select-string", "findstr":
+		return true
+	case "git":
+		for _, a := range atom.Args {
+			if strings.HasPrefix(a, "-") {
+				continue
+			}
+			switch strings.ToLower(a) {
+			case "grep", "log", "diff", "show", "status", "blame":
+				return true
+			}
+			return false
+		}
 	}
 	return false
 }

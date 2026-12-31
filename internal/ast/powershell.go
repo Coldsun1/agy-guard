@@ -28,20 +28,22 @@ type PowerShellWorker struct {
 }
 
 type psWorkerResponse struct {
-	Errors      []string     `json:"errors"`
-	Commands    []psCommand  `json:"commands"`
-	DotNetCalls []string     `json:"dotnet_calls"`
-	HasSubexpr  bool         `json:"has_subexpr"`
-	HasDynamic  bool         `json:"has_dynamic"`
-	PipeToShell bool         `json:"pipe_to_shell"`
+	Errors            []string    `json:"errors"`
+	Commands          []psCommand `json:"commands"`
+	DotNetCalls       []string    `json:"dotnet_calls"`
+	HasSubexpr        bool        `json:"has_subexpr"`
+	HasDynamic        bool        `json:"has_dynamic"`
+	PipeToShell       bool        `json:"pipe_to_shell"`
+	HasCmdObfuscation bool        `json:"has_cmd_obfuscation"`
 }
 
 type psCommand struct {
-	Raw       string       `json:"raw"`
-	Name      string       `json:"name"`
-	Args      []string     `json:"args"`
-	Dynamic   bool         `json:"dynamic"`
-	Redirects []psRedirect `json:"redirects"`
+	Raw         string       `json:"raw"`
+	Name        string       `json:"name"`
+	Args        []string     `json:"args"`
+	Dynamic     bool         `json:"dynamic"`
+	Redirects   []psRedirect `json:"redirects"`
+	PipedScript string       `json:"piped_script,omitempty"`
 }
 
 type psRedirect struct {
@@ -72,8 +74,11 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
         $hasSubexpr = ($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.SubExpressionAst] -or $n -is [System.Management.Automation.Language.ScriptBlockExpressionAst] }, $true).Count -gt 0)
         $hasDynamic = $false
         $pipeToShell = $false
+        $hasCmdObf = $false
+        $pipedScripts = @{}
+        $interpBins = @('node','node.exe','python','python.exe','python3','python3.exe','py','py.exe','bun','bun.exe','deno','deno.exe','perl','perl.exe','ruby','ruby.exe','php','php.exe','lua','lua.exe')
 
-        # Detect pipelines feeding into Invoke-Expression / iex / powershell / pwsh / cmd
+        # Detect pipelines feeding into shells (iex/powershell/bash) AND string/here-string scripts piped into interpreters (e.g. @'...'@ | node)
         $pipes = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.PipelineAst] }, $true)
         foreach ($p in $pipes) {
             if ($p.PipelineElements.Count -ge 2) {
@@ -81,8 +86,21 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
                     $el = $p.PipelineElements[$idx]
                     if ($el -is [System.Management.Automation.Language.CommandAst]) {
                         $cn = $el.GetCommandName()
-                        if ($cn -and ($cn.ToLower() -in @('iex','invoke-expression','powershell','powershell.exe','pwsh','pwsh.exe','cmd','cmd.exe','sh','bash'))) {
-                            $pipeToShell = $true
+                        if ($cn) {
+                            $cnLow = [System.IO.Path]::GetFileName($cn.Replace('\', '/')).ToLower()
+                            if ($cnLow -in @('iex','invoke-expression','powershell','powershell.exe','pwsh','pwsh.exe','cmd','cmd.exe','sh','bash')) {
+                                $pipeToShell = $true
+                            }
+                            if ($cnLow -in $interpBins) {
+                                $prev = $p.PipelineElements[$idx - 1]
+                                if ($prev -is [System.Management.Automation.Language.CommandExpressionAst]) {
+                                    if ($prev.Expression -is [System.Management.Automation.Language.StringConstantExpressionAst]) {
+                                        $pipedScripts[$el.Extent.StartOffset] = [string]$prev.Expression.Value
+                                    } elseif ($prev.Expression -is [System.Management.Automation.Language.ExpandableStringExpressionAst]) {
+                                        $pipedScripts[$el.Extent.StartOffset] = [string]$prev.Expression.Extent.Text
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -103,6 +121,16 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
         foreach ($c in $cmdAsts) {
             $name = $c.GetCommandName()
             $isDyn = $false
+            if ($c.CommandElements.Count -gt 0) {
+                $e0 = $c.CommandElements[0]
+                $e0Txt = $e0.Extent.Text
+                if ($e0Txt -match '\x60[A-Za-z]') {
+                    $isSingleLit = ($e0 -is [System.Management.Automation.Language.StringConstantExpressionAst]) -and ($e0.StringConstantType -in @([System.Management.Automation.Language.StringConstantType]::SingleQuoted, [System.Management.Automation.Language.StringConstantType]::SingleQuotedHereString))
+                    if (-not $isSingleLit) {
+                        $hasCmdObf = $true
+                    }
+                }
+            }
             if ([string]::IsNullOrEmpty($name)) {
                 $isDyn = $true
                 $hasDynamic = $true
@@ -122,6 +150,9 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
                 if ($el -is [System.Management.Automation.Language.StringConstantExpressionAst]) {
                     $argsList += [string]$el.Value
                 } elseif ($el -is [System.Management.Automation.Language.CommandParameterAst]) {
+                    if ($el.Extent.Text -match '\x60[A-Za-z]') {
+                        $hasCmdObf = $true
+                    }
                     $pTxt = '-' + $el.ParameterName
                     if ($el.Argument -ne $null) {
                         $argsList += ($pTxt + ':' + $el.Argument.Extent.Text)
@@ -139,12 +170,17 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
                     $redirs += @{ op = $op; target = $r.Location.Extent.Text }
                 }
             }
+            $pScript = ''
+            if ($pipedScripts.ContainsKey($c.Extent.StartOffset)) {
+                $pScript = [string]$pipedScripts[$c.Extent.StartOffset]
+            }
             $cmds += @{
                 raw = $c.Extent.Text
                 name = [string]$name
                 args = $argsList
                 dynamic = $isDyn
                 redirects = $redirs
+                piped_script = $pScript
             }
         }
 
@@ -155,12 +191,13 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
             has_subexpr = $hasSubexpr
             has_dynamic = $hasDynamic
             pipe_to_shell = $pipeToShell
+            has_cmd_obfuscation = $hasCmdObf
         }
         $json = $resp | ConvertTo-Json -Depth 6 -Compress
         [Console]::Out.WriteLine($json)
         [Console]::Out.Flush()
     } catch {
-        $errResp = @{ errors = @($_.Exception.Message); commands = @(); dotnet_calls = @(); has_subexpr = $false; has_dynamic = $true; pipe_to_shell = $false } | ConvertTo-Json -Compress
+        $errResp = @{ errors = @($_.Exception.Message); commands = @(); dotnet_calls = @(); has_subexpr = $false; has_dynamic = $true; pipe_to_shell = $false; has_cmd_obfuscation = $false } | ConvertTo-Json -Compress
         [Console]::Out.WriteLine($errResp)
         [Console]::Out.Flush()
     }
@@ -313,6 +350,9 @@ func (w *PowerShellWorker) Parse(raw, hostContext string, depth int) ParseResult
 	}
 	res.HasSubshell = parsed.HasSubexpr
 	res.HasPipeToShell = parsed.PipeToShell
+	if parsed.HasCmdObfuscation {
+		res.HasObfuscation = true
+	}
 	res.DotNetCalls = parsed.DotNetCalls
 
 	for _, c := range parsed.Commands {
@@ -338,6 +378,13 @@ func (w *PowerShellWorker) Parse(raw, hostContext string, depth int) ParseResult
 			HostContext:    hostContext,
 			Depth:          depth,
 			DotNetCalls:    parsed.DotNetCalls,
+		}
+		if c.PipedScript != "" && isInterpreterBin(norm) {
+			atom.InlineScript = &InlineScript{
+				Interpreter: norm,
+				Code:        c.PipedScript,
+				FromStdin:   true,
+			}
 		}
 		if norm == "invoke-expression" {
 			res.HasObfuscation = true
@@ -375,10 +422,100 @@ func DecodePSUTF16LE(b64 string) (string, error) {
 	return string(utf16.Decode(u16)), nil
 }
 
+// hasPSBacktickObfuscation detects PowerShell backtick-obfuscated tokens outside string
+// literals (e.g. unquoted i`ex, r`m, Re`move-Item, -E`ncodedCommand, C:\W`indows).
+// It properly skips PowerShell single-quoted strings ('...'), here-strings (@'...'@, @"..."@),
+// double-quoted data strings ("..."), and # comments so JS template literals, Markdown
+// backticks, or SQL identifiers inside inline scripts never false-positive.
+// Double-quoted command obfuscation (e.g. `& "Re`move-Item"`) is additionally caught by
+// .NET Parser::ParseInput via psWorkerResponse.HasCmdObfuscation.
 func hasPSBacktickObfuscation(s string) bool {
-	// Detect inline backtick inside identifiers (e.g. i`ex, r`m, Re`move-Item), ignoring standard escapes (`n `r `t `0 `" `' ``).
-	for i := 0; i < len(s)-1; i++ {
-		if s[i] == '`' {
+	n := len(s)
+	for i := 0; i < n; i++ {
+		ch := s[i]
+
+		// Skip PowerShell single-quoted (@'...'@) and double-quoted (@"..."@) here-strings.
+		if ch == '@' && i+1 < n && (s[i+1] == '\'' || s[i+1] == '"') {
+			q := s[i+1]
+			j := i + 2
+			for j < n && (s[j] == ' ' || s[j] == '\t') {
+				j++
+			}
+			if j < n && (s[j] == '\n' || s[j] == '\r') {
+				if s[j] == '\r' && j+1 < n && s[j+1] == '\n' {
+					j += 2
+				} else {
+					j++
+				}
+				closed := false
+				for j < n {
+					// Closing delimiter must appear at start of a line: '<@ or "@
+					if j+1 < n && s[j] == q && s[j+1] == '@' {
+						i = j + 1
+						closed = true
+						break
+					}
+					nl := strings.IndexByte(s[j:], '\n')
+					if nl < 0 {
+						break
+					}
+					j += nl + 1
+				}
+				if closed {
+					continue
+				}
+				// Unterminated here-string: stop scanning here and let PS parser report syntax error.
+				return false
+			}
+		}
+
+		// Skip PowerShell single-quoted string literals ('...'; '' is an escaped quote).
+		// PowerShell NEVER interprets backticks inside single quotes.
+		if ch == '\'' {
+			i++
+			for i < n {
+				if s[i] == '\'' {
+					if i+1 < n && s[i+1] == '\'' {
+						i += 2
+						continue
+					}
+					break
+				}
+				i++
+			}
+			continue
+		}
+
+		// Skip PowerShell double-quoted strings ("..."; `" and "" are escaped quotes).
+		if ch == '"' {
+			i++
+			for i < n {
+				if s[i] == '`' && i+1 < n {
+					i += 2
+					continue
+				}
+				if s[i] == '"' {
+					if i+1 < n && s[i+1] == '"' {
+						i += 2
+						continue
+					}
+					break
+				}
+				i++
+			}
+			continue
+		}
+
+		// Skip PowerShell # line comments when at start of line or preceded by whitespace/operator.
+		if ch == '#' && (i == 0 || s[i-1] == ' ' || s[i-1] == '\t' || s[i-1] == '\n' || s[i-1] == '\r' || s[i-1] == ';') {
+			for i < n && s[i] != '\n' {
+				i++
+			}
+			continue
+		}
+
+		// Unquoted backtick followed by an ASCII letter (outside standard PS escapes / line continuation).
+		if ch == '`' && i+1 < n {
 			nxt := s[i+1]
 			switch nxt {
 			case 'n', 'r', 't', '0', 'a', 'b', 'f', 'v', '"', '\'', '`', '$', ' ', '\n', '\r':

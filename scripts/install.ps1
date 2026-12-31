@@ -13,11 +13,28 @@ $PolicyPath = Join-Path $InstallDir 'policy.yaml'
 Write-Host "[1/4] Building agy-guard.exe from $RepoRoot ..." -ForegroundColor Cyan
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 
-# Stop running daemon and any orphaned agy-guard instances + their codex app-server children before replacing binary
-if (Test-Path $BinPath) {
-    try { & $BinPath stop | Out-Null } catch {}
-    Start-Sleep -Milliseconds 300
+$StageBinPath = "$BinPath.new"
+Push-Location $RepoRoot
+try {
+    # Build to a staging path first (without `-ldflags="-s -w"` to avoid Windows Defender ML false positives
+    # on stripped Go binaries) so the live daemon swap window is only milliseconds instead of a full compile.
+    go build -o $StageBinPath ./cmd/agy-guard
+    if ($LASTEXITCODE -ne 0) { throw "go build failed" }
+} finally {
+    Pop-Location
 }
+
+# Atomic Windows executable swap: rename the live binary aside first (Windows allows renaming
+# a running .exe even while concurrent hooks are firing), move the newly built binary into place
+# immediately, then stop the old daemon so every subsequent hook uses the new binary.
+$OldBinPath = "$BinPath.old.$PID"
+if (Test-Path $BinPath) {
+    Move-Item -Force -Path $BinPath -Destination $OldBinPath
+}
+Move-Item -Force -Path $StageBinPath -Destination $BinPath
+
+try { & $BinPath stop | Out-Null } catch {}
+Start-Sleep -Milliseconds 250
 Get-Process -Name agy-guard -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 try {
     # Clean up any orphaned codex app-server processes launched by prior agy-guard daemons
@@ -26,16 +43,11 @@ try {
         Where-Object { $_.CommandLine -like '*app-server*' -and $_.CommandLine -like '*mcp_servers={}*' -and $_.CommandLine -like '*features.multi_agent=false*' } |
         ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 } catch {}
-Start-Sleep -Milliseconds 250
+Start-Sleep -Milliseconds 200
 
-Push-Location $RepoRoot
-try {
-    # Build without `-ldflags="-s -w"` to avoid Windows Defender ML false positives on stripped Go binaries.
-    go build -o $BinPath ./cmd/agy-guard
-    if ($LASTEXITCODE -ne 0) { throw "go build failed" }
-} finally {
-    Pop-Location
-}
+# Best-effort cleanup of renamed old binaries once their processes exit.
+Get-ChildItem -Path $InstallDir -Filter 'agy-guard.exe.old.*' -ErrorAction SilentlyContinue |
+    ForEach-Object { Remove-Item -Force -Path $_.FullName -ErrorAction SilentlyContinue }
 Write-Host "      Built: $BinPath" -ForegroundColor Green
 
 Write-Host "[2/4] Initializing / syncing policy.yaml ..." -ForegroundColor Cyan

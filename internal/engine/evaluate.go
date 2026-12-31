@@ -99,7 +99,8 @@ func (e *Engine) EvaluatePreToolUse(ctx context.Context, in protocol.HookInput) 
 			grantCandidate = buildGrantCandidate(in, kind, parsed, r2, rep.Stage, rep.Risk, postTaints, pol)
 		}
 
-		e.State.RecordPreDecision(in.ConversationID, grantScopeID, in.ToolCall.ID, in.ToolCall.Name, summary, rep.Rule, rep.EngineDecision, effective, grantCandidate)
+		approvalSummary := summarizeForApprovalMemory(in.ToolCall, kind, summary)
+		e.State.RecordPreDecision(in.ConversationID, grantScopeID, in.ToolCall.ID, in.ToolCall.Name, summary, approvalSummary, rep.Rule, rep.EngineDecision, effective, grantCandidate)
 		e.Audit.Log(audit.Entry{
 			Event:          "pre_tool_use",
 			Mode:           string(modeOf(pol)),
@@ -244,6 +245,7 @@ func (e *Engine) EvaluatePreToolUse(ctx context.Context, in protocol.HookInput) 
 		RuleHint:        r2.rule + ": " + r2.reason,
 		CommandPreview:  extractCommandPreview(in.ToolCall, kind),
 		EditPreview:     extractEditPreview(in.ToolCall, kind),
+		ToolArgsPreview: extractToolArgsPreview(in.ToolCall, kind),
 		Parsed:          parsed,
 		Transcript:      cleanCtx,
 		Policy:          pol,
@@ -360,35 +362,57 @@ func summarizeToolCall(tc protocol.ToolCall, kind protocol.ToolKind) string {
 	}
 }
 
+func summarizeForApprovalMemory(tc protocol.ToolCall, kind protocol.ToolKind, fallback string) string {
+	const maxApprovalLen = 450
+	switch kind {
+	case protocol.ToolShellExec:
+		s := tc.CommandLine()
+		if len(s) > maxApprovalLen {
+			return s[:maxApprovalLen] + "..."
+		}
+		return s
+	case protocol.ToolMCP:
+		srv := tc.ArgString("ServerName", "serverName")
+		tool := tc.ArgString("ToolName", "toolName")
+		b, _ := json.Marshal(tc.Args["Arguments"])
+		argStr := string(b)
+		if len(argStr) > maxApprovalLen {
+			argStr = argStr[:maxApprovalLen] + "..."
+		}
+		return fmt.Sprintf("%s(%s.%s %s)", tc.Name, srv, tool, argStr)
+	default:
+		return fallback
+	}
+}
+
+func clipHeadTail(s string, head, tail int) string {
+	if len(s) <= head+tail {
+		return s
+	}
+	omitted := len(s) - head - tail
+	return fmt.Sprintf("%s\n...<omitted %d chars>...\n%s", s[:head], omitted, s[len(s)-tail:])
+}
+
 func extractCommandPreview(tc protocol.ToolCall, kind protocol.ToolKind) string {
 	if kind != protocol.ToolShellExec {
 		return ""
 	}
 	cmd := tc.CommandLine()
-	if len(cmd) <= 220 {
+	if cmd == "" {
 		return ""
 	}
-	const maxLen = 6000
-	if len(cmd) > maxLen {
-		return cmd[:maxLen] + "...<truncated>"
-	}
-	return cmd
+	// Pass the complete command up to 32 KB so Stage 4 never has to guess what an inline script does;
+	// for giant pastes >32 KB, preserve both head (24 KB) and tail (8 KB).
+	return clipHeadTail(cmd, 24000, 8000)
 }
 
 func extractEditPreview(tc protocol.ToolCall, kind protocol.ToolKind) string {
 	if kind != protocol.ToolFileEdit && kind != protocol.ToolFileWrite {
 		return ""
 	}
-	const maxLen = 1500
-	clip := func(s string, n int) string {
-		if len(s) <= n {
-			return s
-		}
-		return s[:n] + "...<truncated>"
-	}
 	if kind == protocol.ToolFileWrite {
 		if c := tc.ArgString("Content", "content", "CodeContent", "codeContent"); c != "" {
-			return "Content:\n" + clip(c, maxLen)
+			return "Content:\n" + clipHeadTail(c, 18000, 6000)
 		}
 		return ""
 	}
@@ -396,17 +420,32 @@ func extractEditPreview(tc protocol.ToolCall, kind protocol.ToolKind) string {
 	tgt := tc.ArgString("Target", "target", "TargetContent", "targetContent")
 	rep := tc.ArgString("Replacement", "replacement", "ReplacementContent", "replacementContent")
 	if tgt != "" || rep != "" {
-		return fmt.Sprintf("--- Target ---\n%s\n+++ Replacement +++\n%s", clip(tgt, 650), clip(rep, 650))
+		return fmt.Sprintf("--- Target ---\n%s\n+++ Replacement +++\n%s", clipHeadTail(tgt, 9000, 3000), clipHeadTail(rep, 9000, 3000))
 	}
 	if edits, ok := tc.Args["Edits"]; ok && edits != nil {
 		b, _ := json.Marshal(edits)
-		return "Edits:\n" + clip(string(b), maxLen)
+		return "Edits:\n" + clipHeadTail(string(b), 18000, 6000)
 	}
 	if chunks, ok := tc.Args["ReplacementChunks"]; ok && chunks != nil {
 		b, _ := json.Marshal(chunks)
-		return "ReplacementChunks:\n" + clip(string(b), maxLen)
+		return "ReplacementChunks:\n" + clipHeadTail(string(b), 18000, 6000)
 	}
 	return ""
+}
+
+func extractToolArgsPreview(tc protocol.ToolCall, kind protocol.ToolKind) string {
+	if kind == protocol.ToolShellExec || kind == protocol.ToolFileEdit || kind == protocol.ToolFileWrite || len(tc.Args) == 0 {
+		return ""
+	}
+	b, err := json.Marshal(tc.Args)
+	if err != nil {
+		return ""
+	}
+	s := string(b)
+	if len(s) <= 180 {
+		return ""
+	}
+	return clipHeadTail(s, 12000, 4000)
 }
 
 func hostTierOf(pol *config.Policy, host string) string {

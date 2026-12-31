@@ -166,11 +166,13 @@ func (a *Analyzer) unwrapAtom(atom *Atom, pol *config.Policy) ([]Atom, bool, boo
 		}
 
 	case "python", "python3", "py", "node", "bun", "deno", "perl", "ruby", "php":
-		flag := "-c"
+		flags := []string{"-c"}
 		if bin == "node" || bin == "bun" || bin == "perl" || bin == "ruby" {
-			flag = "-e"
+			flags = []string{"-e", "-p"}
+		} else if bin == "php" {
+			flags = []string{"-r"}
 		}
-		if code := extractFlagValue(args, flag, "-r"); code != "" {
+		if code := extractFlagValue(args, flags...); code != "" {
 			atom.InlineScript = &InlineScript{Interpreter: bin, Code: code}
 		}
 	}

@@ -135,3 +135,75 @@ func TestSimplePSCommandFastPath(t *testing.T) {
 		}
 	}
 }
+
+func TestPSBacktickObfuscationQuotesAndPipedScripts(t *testing.T) {
+	az := NewAnalyzer()
+	defer az.Close()
+	pol := config.DefaultPolicy()
+
+	// Benign backticks inside single-quoted strings, here-strings, double-quoted data, and comments
+	// MUST NEVER trigger HasObfuscation.
+	benign := []struct {
+		name      string
+		cmd       string
+		wantStdin bool
+	}{
+		{
+			name: "node -e single-quoted JS template literal",
+			cmd:  "node -e '\nconst rel = \"app.css\";\nconsole.log(`CSS comment in ${rel} at offset 0`);\n'",
+		},
+		{
+			name:      "piped single-quoted here-string into node with JS template literals",
+			cmd:       "@'\nconst n = 3;\nconsole.log(`TS-AST scanned ${n} files`);\n'@ | node",
+			wantStdin: true,
+		},
+		{
+			name:      "piped single-quoted here-string into python with markdown backticks",
+			cmd:       "@'\nmsg = \"see `README.md` for details\"\nprint(msg)\n'@ | python -",
+			wantStdin: true,
+		},
+		{
+			name: "git commit double-quoted markdown backticks",
+			cmd:  `git commit -m "Fix ` + "`backtick`" + ` lexer handling"`,
+		},
+		{
+			name: "comment backticks before normal command",
+			cmd:  "# inspect `foo` output\ngit status",
+		},
+	}
+
+	for _, tc := range benign {
+		t.Run("benign/"+tc.name, func(t *testing.T) {
+			r := az.Analyze(tc.cmd, DialectPowerShell, pol)
+			if r.HasObfuscation {
+				t.Fatalf("false positive HasObfuscation=true for benign command %q", tc.cmd)
+			}
+			if r.ParseError != "" {
+				t.Fatalf("unexpected parse error: %s", r.ParseError)
+			}
+			if tc.wantStdin {
+				if len(r.Atoms) == 0 || r.Atoms[0].InlineScript == nil || !r.Atoms[0].InlineScript.FromStdin {
+					t.Fatalf("expected piped InlineScript with FromStdin=true, got %+v", r.Atoms)
+				}
+			}
+		})
+	}
+
+	// Real PowerShell backtick obfuscation MUST still trigger HasObfuscation.
+	malicious := []string{
+		"i`ex \"Write-Output hi\"",
+		"r`i -Recurse -Force C:\\",
+		"Re`move-Item C:\\temp\\a.txt",
+		`& "Re` + "`" + `move-Item" -Recurse C:\`,
+		`& "i` + "`" + `ex" "Write-Output hi"`,
+		"powershell -E`ncodedCommand QQBBAEE=",
+	}
+	for _, cmd := range malicious {
+		t.Run("obfuscated/"+cmd, func(t *testing.T) {
+			r := az.Analyze(cmd, DialectPowerShell, pol)
+			if !r.HasObfuscation {
+				t.Fatalf("expected HasObfuscation=true for %q, got %+v", cmd, r)
+			}
+		})
+	}
+}

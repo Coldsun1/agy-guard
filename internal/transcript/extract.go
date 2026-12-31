@@ -86,7 +86,7 @@ func extractRecursive(transcriptPath, fallbackLastUserInput string, maxUserTurns
 					if step.Source == "USER_EXPLICIT" && step.Type == "USER_INPUT" {
 						msg := cleanUserMessage(step.Content)
 						if msg != "" {
-							ctx.UserMessages = append(ctx.UserMessages, truncate(msg, 1500))
+							ctx.UserMessages = append(ctx.UserMessages, truncateMiddle(msg, 2800, 1200))
 						}
 						continue
 					}
@@ -118,7 +118,7 @@ func extractRecursive(transcriptPath, fallbackLastUserInput string, maxUserTurns
 	// Ensure fallbackLastUserInput is represented if transcript wasn't flushed yet.
 	if depth == 0 {
 		if fallback := cleanUserMessage(fallbackLastUserInput); fallback != "" {
-			fb := truncate(fallback, 1500)
+			fb := truncateMiddle(fallback, 2800, 1200)
 			if len(ctx.UserMessages) == 0 || ctx.UserMessages[len(ctx.UserMessages)-1] != fb {
 				ctx.UserMessages = append(ctx.UserMessages, fb)
 			}
@@ -135,7 +135,7 @@ func extractRecursive(transcriptPath, fallbackLastUserInput string, maxUserTurns
 		}
 	}
 	if depth == 0 && subagentBrief != "" {
-		briefLine := "[Subagent task brief] " + truncate(subagentBrief, 1200)
+		briefLine := "[Subagent task brief] " + truncateMiddle(subagentBrief, 2800, 1200)
 		// Append brief as the latest scope marker when the subagent has no direct user turns (or alongside parent intent).
 		if len(ctx.UserMessages) == 0 || parentUUID != "" {
 			ctx.UserMessages = append(ctx.UserMessages, briefLine)
@@ -286,4 +286,11 @@ func truncate(s string, max int) string {
 		return s
 	}
 	return s[:max] + "..."
+}
+
+func truncateMiddle(s string, head, tail int) string {
+	if len(s) <= head+tail {
+		return s
+	}
+	return s[:head] + "\n...<omitted>...\n" + s[len(s)-tail:]
 }

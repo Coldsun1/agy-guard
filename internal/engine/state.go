@@ -41,13 +41,14 @@ func commandMentionsSecretFile(cmd string) bool {
 // PendingPrompt records a tool call that agy-guard escalated to force_ask
 // so PostToolUse can detect when the user approved it.
 type PendingPrompt struct {
-	ToolCallID     string
-	ToolName       string
-	Summary        string
-	Rule           string
-	GrantScopeID   string
-	GrantCandidate *SessionGrant
-	CreatedAt      time.Time
+	ToolCallID      string
+	ToolName        string
+	Summary         string
+	ApprovalSummary string
+	Rule            string
+	GrantScopeID    string
+	GrantCandidate  *SessionGrant
+	CreatedAt       time.Time
 }
 
 // UserApproval records an action the user personally approved (force_ask -> PostToolUse),
@@ -217,7 +218,7 @@ func (s *StateStore) CheckCircuitBreaker(convID string, cfg config.CircuitBreake
 // RecordPreDecision records block counts and pending force_ask prompts for PostToolUse correlation.
 // PendingPrompts and GrantCandidate are only stored when effectiveDecision actually prompts the user
 // (so shadow mode never fakes user approval or mints grants).
-func (s *StateStore) RecordPreDecision(convID, grantScopeID, toolCallID, toolName, summary, rule, engineDecision, effectiveDecision string, grantCandidate *SessionGrant) {
+func (s *StateStore) RecordPreDecision(convID, grantScopeID, toolCallID, toolName, summary, approvalSummary, rule, engineDecision, effectiveDecision string, grantCandidate *SessionGrant) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	st := s.getLocked(convID)
@@ -249,14 +250,18 @@ func (s *StateStore) RecordPreDecision(convID, grantScopeID, toolCallID, toolNam
 		if grantScopeID == "" {
 			grantScopeID = convID
 		}
+		if approvalSummary == "" {
+			approvalSummary = summary
+		}
 		st.PendingPrompts[toolCallID] = PendingPrompt{
-			ToolCallID:     toolCallID,
-			ToolName:       toolName,
-			Summary:        summary,
-			Rule:           rule,
-			GrantScopeID:   grantScopeID,
-			GrantCandidate: candCopy,
-			CreatedAt:      now,
+			ToolCallID:      toolCallID,
+			ToolName:        toolName,
+			Summary:         summary,
+			ApprovalSummary: approvalSummary,
+			Rule:            rule,
+			GrantScopeID:    grantScopeID,
+			GrantCandidate:  candCopy,
+			CreatedAt:       now,
 		}
 	}
 }
@@ -289,9 +294,13 @@ func (s *StateStore) ObservePostTool(convID, toolCallID string, cfg config.Sessi
 	// earlier one-shot approvals too (strictly prompt-injection-safe: only user-clicked prompts).
 	if !strings.HasPrefix(p.Rule, "meta_guard.") && !strings.HasPrefix(p.Rule, "hard_deny.") {
 		s.pruneExpiredApprovalsLocked(grantSt, cfg.TTLMinutes)
+		appSum := p.ApprovalSummary
+		if appSum == "" {
+			appSum = p.Summary
+		}
 		entry := UserApproval{
 			ToolName:   p.ToolName,
-			Summary:    p.Summary,
+			Summary:    appSum,
 			Rule:       p.Rule,
 			ApprovedAt: now,
 		}

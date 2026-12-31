@@ -16,11 +16,12 @@ type Redirect struct {
 	Write  bool   `json:"write"`
 }
 
-// InlineScript captures code passed inline to an interpreter (python -c, node -e, bash -c, etc.).
+// InlineScript captures code passed inline to an interpreter (python -c, node -e, bash -c, piped here-string, etc.).
 type InlineScript struct {
 	Interpreter string `json:"interpreter"`
 	Code        string `json:"code"`
 	Encoded     bool   `json:"encoded,omitempty"`
+	FromStdin   bool   `json:"from_stdin,omitempty"`
 }
 
 // SSHCall holds structured metadata extracted from ssh / scp / rsync / sftp invocations.

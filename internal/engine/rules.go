@@ -1085,7 +1085,7 @@ func isDangerousDevSubcmd(atom ast.Atom) bool {
 }
 
 func checkInlinePythonLint(atom ast.Atom) (ruleEval, bool) {
-	if atom.InlineScript == nil {
+	if atom.InlineScript == nil || atom.InlineScript.FromStdin {
 		return ruleEval{}, false
 	}
 	switch atom.Binary {
