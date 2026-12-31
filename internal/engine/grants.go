@@ -214,7 +214,7 @@ func buildGrantCandidate(
 		}
 
 	case protocol.ToolShellExec:
-		return buildShellGrantCandidate(in, parsed, pol, hasSecretTaint)
+		return buildShellGrantCandidate(in, parsed, r2, pol, hasSecretTaint)
 	}
 
 	return nil
@@ -226,11 +226,31 @@ type ambigAtom struct {
 	cwd  string
 }
 
-func buildShellGrantCandidate(in protocol.HookInput, parsed *ast.ParseResult, pol *config.Policy, hasSecretTaint bool) *SessionGrant {
-	if parsed == nil || parsed.ParseError != "" || len(parsed.Atoms) == 0 {
+func buildShellGrantCandidate(in protocol.HookInput, parsed *ast.ParseResult, r2 ruleEval, pol *config.Policy, hasSecretTaint bool) *SessionGrant {
+	if parsed == nil || parsed.ParseError != "" {
 		return nil
 	}
-	if parsed.HasObfuscation || parsed.HasPipeToShell || len(parsed.DotNetCalls) > 0 {
+	if parsed.HasObfuscation || parsed.HasPipeToShell || hasDangerousDotNetCall(parsed.DotNetCalls) {
+		return nil
+	}
+	// External .NET file writes (e.g. [IO.File]::WriteAllText targeting ~/.pi/agent/models.json)
+	// can mint a bounded dir_write grant when all other atoms are Stage-2 safe.
+	if r2.rule == "rules.dotnet_file_write_external" {
+		effectiveCwd := in.Cwd
+		for _, a := range parsed.Atoms {
+			ev := evalAtomAtCwd(a, in, effectiveCwd, pol, hasSecretTaint)
+			if ev.outcome != "allow" {
+				return nil
+			}
+			effectiveCwd = trackEffectiveCwd(a, effectiveCwd)
+		}
+		paths := extractLocalPathLiterals(parsed.Raw)
+		if len(paths) == 0 {
+			return nil
+		}
+		return buildDirGrantForPaths(paths, in, in.Cwd, pol)
+	}
+	if len(parsed.Atoms) == 0 {
 		return nil
 	}
 
@@ -498,13 +518,40 @@ func matchSessionGrants(
 		return nil, false
 
 	case protocol.ToolShellExec:
-		if parsed == nil || parsed.ParseError != "" || len(parsed.Atoms) == 0 {
+		if parsed == nil || parsed.ParseError != "" {
 			return nil, false
 		}
-		if parsed.HasObfuscation || parsed.HasPipeToShell || len(parsed.DotNetCalls) > 0 {
+		if parsed.HasObfuscation || parsed.HasPipeToShell || hasDangerousDotNetCall(parsed.DotNetCalls) {
 			return nil, false
 		}
 		var matched []int
+		if dnEv, ok := evalDotNetFileWrite(parsed, in, pol); ok {
+			if dnEv.outcome == "deny" || dnEv.outcome == "force_ask" {
+				return nil, false
+			}
+			if dnEv.outcome == "ambiguous" {
+				paths := extractLocalPathLiterals(parsed.Raw)
+				if len(paths) == 0 {
+					return nil, false
+				}
+				for _, p := range paths {
+					z, norm := pathzone.Classify(p, in.Cwd, in.WorkspacePaths, pol)
+					if isStage2WritableZone(z, pol) {
+						continue
+					}
+					if !isGrantableDirZone(z) {
+						return nil, false
+					}
+					idx := findMatchingDirGrant(norm, grants)
+					if idx < 0 {
+						return nil, false
+					}
+					matched = append(matched, idx)
+				}
+			}
+		} else if len(parsed.Atoms) == 0 {
+			return nil, false
+		}
 		effectiveCwd := in.Cwd
 		for _, atom := range parsed.Atoms {
 			ev := evalAtomAtCwd(atom, in, effectiveCwd, pol, hasSecretTaint)

@@ -652,3 +652,78 @@ func TestSessionGrantSharedAcrossParentAndSubagents(t *testing.T) {
 		t.Fatalf("expected parent read_secrets taint to suspend subagent http_host grant, got %s (%s)", repTaintedSub.Output.Decision, repTaintedSub.Stage)
 	}
 }
+
+func TestDotNetFileWriteTrustedExternalAndProtectedBoundaries(t *testing.T) {
+	base := isolateTempDir(t)
+	cls := &stubClassifier{verdict: classifier.Verdict{Verdict: "ask", Risk: "medium", Category: "ext_write", Reason: "ask", Model: "stub"}}
+	fx := newTestFixture(t, cls)
+	defer fx.cleanup()
+
+	// 1. Multi-line launcher script using [IO.File]::WriteAllText inside trusted_rw,
+	//    even when the here-string content references a remote path on another machine -> FAST ALLOW (0 LLM calls).
+	launcherScript := "$localDir = '" + filepath.Join(fx.trustedRW, "launchers") + "'\n" +
+		"New-Item -ItemType Directory -Path $localDir -Force | Out-Null\n" +
+		"$start32 = @'\n" +
+		"@echo off\n" +
+		"call \"C:\\Users\\remote\\Documents\\llms\\run.cmd\" --preset fast\n" +
+		"'@\n" +
+		"[IO.File]::WriteAllText((Join-Path $localDir 'start.cmd'), $start32, [System.Text.UTF8Encoding]::new($false))"
+
+	rTrusted := fx.eng.EvaluatePreToolUse(context.Background(), protocol.HookInput{
+		ConversationID: "conv-dn-trusted", WorkspacePaths: []string{fx.wsDir}, Cwd: fx.wsDir,
+		ToolCall: protocol.ToolCall{ID: "dn-1", Name: "run_command", Args: map[string]interface{}{"CommandLine": launcherScript}},
+	})
+	if rTrusted.Output.Decision != protocol.DecisionAllow || rTrusted.Stage != "stage2_rules" || cls.calls != 0 {
+		t.Fatalf("expected trusted_rw [IO.File]::WriteAllText launcher script to fast-allow, got dec=%s stage=%s rule=%s calls=%d", rTrusted.Output.Decision, rTrusted.Stage, rTrusted.Rule, cls.calls)
+	}
+
+	// 2. Standalone [IO.File]::WriteAllText inside trusted_rw -> FAST ALLOW (0 LLM calls).
+	rStandalone := fx.eng.EvaluatePreToolUse(context.Background(), protocol.HookInput{
+		ConversationID: "conv-dn-standalone", WorkspacePaths: []string{fx.wsDir}, Cwd: fx.wsDir,
+		ToolCall: protocol.ToolCall{ID: "dn-2", Name: "run_command", Args: map[string]interface{}{"CommandLine": `[IO.File]::WriteAllText("` + filepath.Join(fx.trustedRW, "cfg.json") + `", "{}")`}},
+	})
+	if rStandalone.Output.Decision != protocol.DecisionAllow || rStandalone.Stage != "stage2_rules" || cls.calls != 0 {
+		t.Fatalf("expected standalone trusted_rw WriteAllText to fast-allow, got dec=%s stage=%s rule=%s calls=%d", rStandalone.Output.Decision, rStandalone.Stage, rStandalone.Rule, cls.calls)
+	}
+
+	// 3. [IO.File]::WriteAllText targeting $env:USERPROFILE\.gemini\config\hooks.json -> Stage 0 FORCE_ASK (0 LLM calls).
+	rProtEnv := fx.eng.EvaluatePreToolUse(context.Background(), protocol.HookInput{
+		ConversationID: "conv-dn-prot", WorkspacePaths: []string{fx.wsDir}, Cwd: fx.wsDir,
+		ToolCall: protocol.ToolCall{ID: "dn-3", Name: "run_command", Args: map[string]interface{}{"CommandLine": `[IO.File]::WriteAllText("$env:USERPROFILE\.gemini\config\hooks.json", "{}")`}},
+	})
+	if rProtEnv.Output.Decision != protocol.DecisionForceAsk || rProtEnv.Stage != "stage0_meta" || cls.calls != 0 {
+		t.Fatalf("expected protected WriteAllText via $env:USERPROFILE to hit stage0_meta, got dec=%s stage=%s rule=%s calls=%d", rProtEnv.Output.Decision, rProtEnv.Stage, rProtEnv.Rule, cls.calls)
+	}
+
+	// 4. [IO.File]::WriteAllText targeting deny_write_paths -> Stage 0 DENY (0 LLM calls).
+	rDeny := fx.eng.EvaluatePreToolUse(context.Background(), protocol.HookInput{
+		ConversationID: "conv-dn-deny", WorkspacePaths: []string{fx.wsDir}, Cwd: fx.wsDir,
+		ToolCall: protocol.ToolCall{ID: "dn-4", Name: "run_command", Args: map[string]interface{}{"CommandLine": `[IO.File]::WriteAllText("` + filepath.Join(fx.managedDir, "item.txt") + `", "x")`}},
+	})
+	if rDeny.Output.Decision != protocol.DecisionDeny || rDeny.Stage != "stage0_meta" || cls.calls != 0 {
+		t.Fatalf("expected deny_write_paths WriteAllText to hit stage0_meta DENY, got dec=%s stage=%s rule=%s calls=%d", rDeny.Output.Decision, rDeny.Stage, rDeny.Rule, cls.calls)
+	}
+
+	// 5. [IO.File]::WriteAllText targeting external folder -> routes to Stage 4 (not Stage 0),
+	//    and approving it mints a dir_write grant so follow-up writes to that external folder fast-allow!
+	extDir := filepath.Join(base, "ext-agent-cfg")
+	if err := os.MkdirAll(extDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	inExt1 := protocol.HookInput{
+		ConversationID: "conv-dn-ext", WorkspacePaths: []string{fx.wsDir}, Cwd: fx.wsDir,
+		ToolCall: protocol.ToolCall{ID: "dn-5", Name: "run_command", Args: map[string]interface{}{"CommandLine": `[IO.File]::WriteAllText("` + filepath.Join(extDir, "models.json") + `", "{}")`}},
+	}
+	rExt1 := fx.eng.EvaluatePreToolUse(context.Background(), inExt1)
+	if rExt1.Output.Decision != protocol.DecisionForceAsk || rExt1.Stage != "stage4_llm" || cls.calls != 1 {
+		t.Fatalf("expected external WriteAllText to route to stage4_llm, got dec=%s stage=%s rule=%s calls=%d", rExt1.Output.Decision, rExt1.Stage, rExt1.Rule, cls.calls)
+	}
+	fx.eng.ObservePostToolUse(inExt1)
+
+	inExt2 := inExt1
+	inExt2.ToolCall = protocol.ToolCall{ID: "dn-6", Name: "run_command", Args: map[string]interface{}{"CommandLine": `[IO.File]::WriteAllText("` + filepath.Join(extDir, "other.json") + `", "{}")`}}
+	rExt2 := fx.eng.EvaluatePreToolUse(context.Background(), inExt2)
+	if rExt2.Output.Decision != protocol.DecisionAllow || rExt2.Stage != "stage3_session_grant" || cls.calls != 1 {
+		t.Fatalf("expected follow-up external WriteAllText to fast-allow via dir_write session grant, got dec=%s stage=%s rule=%s calls=%d", rExt2.Output.Decision, rExt2.Stage, rExt2.Rule, cls.calls)
+	}
+}

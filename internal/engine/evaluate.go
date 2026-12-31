@@ -367,7 +367,7 @@ func extractCommandPreview(tc protocol.ToolCall, kind protocol.ToolKind) string 
 	if len(cmd) <= 220 {
 		return ""
 	}
-	const maxLen = 2000
+	const maxLen = 6000
 	if len(cmd) > maxLen {
 		return cmd[:maxLen] + "...<truncated>"
 	}

@@ -185,6 +185,9 @@ func evalShellTool(in protocol.HookInput, parsed *ast.ParseResult, pol *config.P
 	}
 	if len(parsed.Atoms) == 0 {
 		if len(parsed.DotNetCalls) > 0 {
+			if ev, ok := evalDotNetFileWrite(parsed, in, pol); ok {
+				return ev
+			}
 			return ruleEval{
 				outcome:     "ambiguous",
 				rule:        "rules.dotnet_expression_review",
@@ -211,6 +214,12 @@ func evalShellTool(in protocol.HookInput, parsed *ast.ParseResult, pol *config.P
 		effectiveCwd = trackEffectiveCwd(atom, effectiveCwd)
 	}
 
+	// If the script also invokes .NET file-write helpers (e.g. [IO.File]::WriteAllText),
+	// verify every extracted target path sits inside a trusted writable zone; otherwise escalate to Stage 4.
+	if ev, ok := evalDotNetFileWrite(parsed, in, pol); ok && severity(ev.outcome) > severity(worst.outcome) {
+		worst = ev
+	}
+
 	// Subshells with non-trivial commands escalate if anything wasn't clearly safe.
 	if parsed.HasSubshell && worst.outcome == "allow" {
 		// Still allow safe read-only subshells (all atoms already verified safe above!),
@@ -219,6 +228,64 @@ func evalShellTool(in protocol.HookInput, parsed *ast.ParseResult, pol *config.P
 	}
 
 	return worst
+}
+
+// evalDotNetFileWrite classifies normal .NET file-write calls (such as [IO.File]::WriteAllText
+// for UTF-8 no-BOM files) by target path zone: trusted writable zones fast-allow, restricted zones
+// force_ask, and external/opaque paths route to Stage 4 + dir_write session grants.
+func evalDotNetFileWrite(parsed *ast.ParseResult, in protocol.HookInput, pol *config.Policy) (ruleEval, bool) {
+	if parsed == nil || !hasDotNetFileWriteCall(parsed.DotNetCalls) {
+		return ruleEval{}, false
+	}
+	paths := extractLocalPathLiterals(parsed.Raw)
+	if len(paths) == 0 {
+		return ruleEval{
+			outcome:     "ambiguous",
+			rule:        "rules.dotnet_file_write_external",
+			risk:        "medium",
+			hostContext: "local",
+			reason:      "PowerShell .NET file write targets a dynamic or unspecified path",
+		}, true
+	}
+	for _, p := range paths {
+		z, norm := pathzone.Classify(p, in.Cwd, in.WorkspacePaths, pol)
+		switch z {
+		case pathzone.ZoneMetaProtected, pathzone.ZoneSystem:
+			return ruleEval{
+				outcome:     "force_ask",
+				rule:        "rules.dotnet_file_write_protected",
+				risk:        "critical",
+				hostContext: "local",
+				pathZone:    string(z),
+				reason:      fmt.Sprintf(".NET file write targets protected/system path: %s", norm),
+			}, true
+		case pathzone.ZoneSensitive, pathzone.ZoneTrustedRO:
+			return ruleEval{
+				outcome:     "force_ask",
+				rule:        "rules.dotnet_file_write_restricted",
+				risk:        "high",
+				hostContext: "local",
+				pathZone:    string(z),
+				reason:      fmt.Sprintf(".NET file write targets sensitive/read-only path: %s", norm),
+			}, true
+		}
+		if !isStage2WritableZone(z, pol) {
+			return ruleEval{
+				outcome:     "ambiguous",
+				rule:        "rules.dotnet_file_write_external",
+				risk:        "medium",
+				hostContext: "local",
+				pathZone:    string(z),
+				reason:      fmt.Sprintf(".NET file write targets path outside trusted writable zones: %s", norm),
+			}, true
+		}
+	}
+	return ruleEval{
+		outcome:     "allow",
+		rule:        "rules.dotnet_file_write_trusted",
+		risk:        "low",
+		hostContext: "local",
+	}, true
 }
 
 func evalAtom(atom ast.Atom, in protocol.HookInput, pol *config.Policy, hasSecretTaint bool) ruleEval {

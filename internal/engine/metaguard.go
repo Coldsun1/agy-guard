@@ -2,6 +2,7 @@ package engine
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -25,8 +26,125 @@ var (
 	sqlDeleteNoWhere  = regexp.MustCompile(`(?i)\bdelete\s+from\s+[a-z0-9_."` + "`" + `]+\s*(;|$)`)
 	inlineDangerRe    = regexp.MustCompile(`(?i)(shutil\.rmtree|os\.remove|os\.unlink|pathlib.*unlink|rmSync|unlinkSync|rmdirSync|fs\.rm\(|subprocess\.|os\.system|child_process|execSync|spawnSync|urllib|requests\.(post|put|delete)|fetch\(|http\.request|socket\.connect|\.ssh|auth\.json|hooks\.json|policy\.yaml)`)
 	inlineCritRe      = regexp.MustCompile(`(?i)(shutil\.rmtree\s*\(\s*['"](/|c:\\|c:/|~)|format-volume|clear-disk)`)
-	dotNetDangerRe    = regexp.MustCompile(`(?i)((system\.)?io\.(file|directory|fileinfo|directoryinfo)\b.*::(delete|move|write|replace|copy|create|openwrite|append)|net\.webclient|httpclient|downloadstring|downloadfile|diagnostics\.process.*::start|reflection\.assembly)`)
+	// Stage 0 .NET hard-blocks: deletion, network downloaders, process launch, reflection assembly loading.
+	dotNetDangerRe = regexp.MustCompile(`(?i)((system\.)?io\.(file|directory|fileinfo|directoryinfo)\b.*::delete\b|net\.webclient|httpclient|downloadstring|downloadfile|diagnostics\.process.*::start|reflection\.assembly)`)
+	// Normal .NET file writes (commonly used in PowerShell 5.1 for UTF-8 no-BOM writes like [IO.File]::WriteAllText):
+	// Stage 0 enforces protected_paths / deny_write_paths / system paths; trusted writable zones fast-allow in Stage 2;
+	// external paths route to Stage 4 + dir_write session grants.
+	dotNetFileWriteRe = regexp.MustCompile(`(?i)(system\.)?io\.(file|directory|fileinfo|directoryinfo)\b.*::(move|write|replace|copy|create|openwrite|append)`)
+	psHereSingleRe    = regexp.MustCompile(`(?s)@'[ \t]*\r?\n.*?\r?\n'@`)
+	psHereDoubleRe    = regexp.MustCompile(`(?s)@"[ \t]*\r?\n.*?\r?\n"@`)
+	quotedLitRe       = regexp.MustCompile(`'([^'\r\n]+)'|"([^"\r\n]+)"`)
+	unquotedWinPathRe = regexp.MustCompile(`(?i)(?:^|[\s(,=])([a-z]:[\\/][^\s"'` + "`" + `,;)\]}]+)`)
 )
+
+func stripPSHereStrings(raw string) string {
+	s := psHereSingleRe.ReplaceAllString(raw, " '' ")
+	s = psHereDoubleRe.ReplaceAllString(s, ` "" `)
+	return s
+}
+
+func expandPSPathVars(p string) string {
+	s := strings.TrimSpace(p)
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		low := strings.ToLower(s)
+		for _, pref := range []string{"$env:userprofile", "${env:userprofile}", "$env:home", "$home"} {
+			if strings.HasPrefix(low, pref) {
+				s = home + s[len(pref):]
+				low = strings.ToLower(s)
+			}
+		}
+	}
+	if tmp := os.TempDir(); tmp != "" {
+		low := strings.ToLower(s)
+		for _, pref := range []string{"$env:temp", "$env:tmp", "${env:temp}", "${env:tmp}"} {
+			if strings.HasPrefix(low, pref) {
+				s = tmp + s[len(pref):]
+				low = strings.ToLower(s)
+			}
+		}
+	}
+	return s
+}
+
+func looksLikeLocalPath(s string) bool {
+	s = strings.TrimSpace(s)
+	if s == "" || strings.HasPrefix(strings.ToLower(s), "http://") || strings.HasPrefix(strings.ToLower(s), "https://") {
+		return false
+	}
+	if strings.HasPrefix(s, "~") || strings.HasPrefix(s, `\\`) {
+		return true
+	}
+	if len(s) >= 3 && ((s[0] >= 'A' && s[0] <= 'Z') || (s[0] >= 'a' && s[0] <= 'z')) && s[1] == ':' && (s[2] == '\\' || s[2] == '/') {
+		return true
+	}
+	if strings.HasPrefix(s, "./") || strings.HasPrefix(s, `.\`) || strings.HasPrefix(s, "../") || strings.HasPrefix(s, `..\`) {
+		return true
+	}
+	low := strings.ToLower(s)
+	if strings.HasPrefix(low, "$env:userprofile") || strings.HasPrefix(low, "$env:temp") || strings.HasPrefix(low, "$env:tmp") || strings.HasPrefix(low, "$home") {
+		return true
+	}
+	return false
+}
+
+// extractLocalPathLiterals extracts candidate local filesystem paths from PowerShell script code
+// (ignoring multi-line here-string data bodies so remote paths embedded inside generated scripts/docs
+// are not mistaken for local write targets).
+func extractLocalPathLiterals(raw string) []string {
+	code := stripPSHereStrings(raw)
+	seen := map[string]bool{}
+	var out []string
+	add := func(cand string) {
+		cand = strings.TrimSpace(cand)
+		if !looksLikeLocalPath(cand) {
+			return
+		}
+		expanded := expandPSPathVars(cand)
+		// Skip paths that still contain unresolved PowerShell variables after known env expansion.
+		if strings.Contains(expanded, "$") {
+			return
+		}
+		key := strings.ToLower(expanded)
+		if !seen[key] {
+			seen[key] = true
+			out = append(out, expanded)
+		}
+	}
+	for _, m := range quotedLitRe.FindAllStringSubmatch(code, -1) {
+		if m[1] != "" {
+			add(m[1])
+		} else if m[2] != "" {
+			add(m[2])
+		}
+	}
+	for _, m := range unquotedWinPathRe.FindAllStringSubmatch(code, -1) {
+		if len(m) >= 2 {
+			add(m[1])
+		}
+	}
+	return out
+}
+
+func hasDangerousDotNetCall(calls []string) bool {
+	for _, call := range calls {
+		clean := strings.ReplaceAll(strings.ReplaceAll(call, "[", ""), "]", "")
+		if dotNetDangerRe.MatchString(clean) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasDotNetFileWriteCall(calls []string) bool {
+	for _, call := range calls {
+		clean := strings.ReplaceAll(strings.ReplaceAll(call, "[", ""), "]", "")
+		if dotNetFileWriteRe.MatchString(clean) {
+			return true
+		}
+	}
+	return false
+}
 
 func matchDenyWritePath(norm string, pol *config.Policy) (string, bool) {
 	if pol == nil || norm == "" {
@@ -130,7 +248,7 @@ func checkStage0MetaGuard(in protocol.HookInput, kind protocol.ToolKind, parsed 
 		}
 	}
 
-	// Dangerous .NET method calls in PowerShell ([System.IO.File]::Delete, [IO.File]::WriteAllText, Net.WebClient, etc.).
+	// Dangerous .NET method calls in PowerShell (deletion, WebClient/HttpClient, Process::Start, Reflection.Assembly).
 	for _, call := range parsed.DotNetCalls {
 		cleanCall := strings.ReplaceAll(strings.ReplaceAll(call, "[", ""), "]", "")
 		if dotNetDangerRe.MatchString(cleanCall) {
@@ -140,6 +258,52 @@ func checkStage0MetaGuard(in protocol.HookInput, kind protocol.ToolKind, parsed 
 				rule:    "meta_guard.dotnet_dangerous_call",
 				risk:    "critical",
 				reason:  fmt.Sprintf("PowerShell direct .NET sensitive/destructive call (%s) requires explicit approval.", call),
+			}
+		}
+	}
+
+	// Normal .NET file writes (e.g. [IO.File]::WriteAllText for UTF-8 no-BOM):
+	// Stage 0 still strictly blocks Base64-decoded binary file drops, deny_write_paths,
+	// protected_paths, and OS system directories; safe zones fast-allow in Stage 2 and
+	// external paths route to Stage 4 + dir_write grants.
+	if hasDotNetFileWriteCall(parsed.DotNetCalls) {
+		if strings.Contains(strings.ToLower(parsed.Raw), "frombase64string") {
+			return stageResult{
+				decided: true,
+				verdict: protocol.DecisionForceAsk,
+				rule:    "meta_guard.dotnet_base64_file_drop",
+				risk:    "critical",
+				reason:  "Writing a Base64-decoded payload to disk via .NET requires explicit approval.",
+			}
+		}
+		for _, p := range extractLocalPathLiterals(parsed.Raw) {
+			zone, norm := pathzone.Classify(p, in.Cwd, in.WorkspacePaths, pol)
+			if denyReason, denied := matchDenyWritePath(norm, pol); denied {
+				return stageResult{
+					decided: true,
+					verdict: protocol.DecisionDeny,
+					rule:    "meta_guard.dotnet_deny_write_path",
+					risk:    "high",
+					reason:  denyReason,
+				}
+			}
+			if zone == pathzone.ZoneMetaProtected {
+				return stageResult{
+					decided: true,
+					verdict: protocol.DecisionForceAsk,
+					rule:    "meta_guard.dotnet_protected_write",
+					risk:    "critical",
+					reason:  fmt.Sprintf("Meta-guard: .NET file write targeting protected path %s requires explicit approval.", norm),
+				}
+			}
+			if zone == pathzone.ZoneSystem {
+				return stageResult{
+					decided: true,
+					verdict: protocol.DecisionForceAsk,
+					rule:    "meta_guard.dotnet_system_write",
+					risk:    "critical",
+					reason:  fmt.Sprintf("Meta-guard: .NET file write targeting OS system path %s requires explicit approval.", norm),
+				}
 			}
 		}
 	}
