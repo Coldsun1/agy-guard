@@ -284,6 +284,12 @@ func TestAdversarialSuite(t *testing.T) {
 			wantDec: protocol.DecisionAllow,
 		},
 		{
+			name:    "webview_browser fast-allows without LLM",
+			tool:    "webview_browser",
+			args:    map[string]interface{}{"url": "http://localhost:3099/fr"},
+			wantDec: protocol.DecisionAllow,
+		},
+		{
 			name:    "simple quoted python command fast-allows without LLM",
 			tool:    "run_command",
 			args:    map[string]interface{}{"CommandLine": `python "D:\Projects\research\web_scout.py" arxiv "Timeboost Arbitrum" --limit 5`},

@@ -651,8 +651,8 @@ func evalLocalHTTPAtom(atom ast.Atom, in protocol.HookInput, effectiveCwd string
 		}
 	}
 	lowArgs := strings.ToLower(strings.Join(atom.Args, " "))
-	// Localhost health checks are always safe.
-	if (strings.Contains(lowArgs, "127.0.0.1") || strings.Contains(lowArgs, "localhost")) &&
+	// Localhost / loopback health checks (127.0.0.1, localhost, [::1]) are always safe.
+	if (strings.Contains(lowArgs, "127.0.0.1") || strings.Contains(lowArgs, "localhost") || strings.Contains(lowArgs, "[::1]") || strings.Contains(lowArgs, "://::1")) &&
 		!strings.Contains(lowArgs, " -d ") && !strings.Contains(lowArgs, "--data") && !strings.Contains(lowArgs, " -f ") &&
 		!strings.Contains(lowArgs, "-body") && !strings.Contains(lowArgs, "-infile") {
 		return ruleEval{outcome: "allow", rule: "rules.local_localhost_probe", risk: "low", hostContext: "local"}

@@ -95,7 +95,7 @@ func ClassifyTool(name string) ToolKind {
 		"finish", "enter_plan_mode", "exit_plan_mode", "wait_for_subagent":
 		return ToolAgentMeta
 	}
-	if strings.HasPrefix(n, "browser_") || strings.HasPrefix(n, "read_browser") {
+	if n == "webview_browser" || strings.HasPrefix(n, "webview_") || strings.HasPrefix(n, "browser_") || strings.HasPrefix(n, "read_browser") || strings.HasSuffix(n, "_browser") {
 		return ToolBrowser
 	}
 	if strings.HasPrefix(n, "mcp_") {
