@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 )
@@ -35,10 +36,17 @@ type rawStep struct {
 	} `json:"tool_calls"`
 }
 
-var userReqRe = regexp.MustCompile(`(?s)<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>`)
+var (
+	userReqRe         = regexp.MustCompile(`(?s)<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>`)
+	subagentSenderRe  = regexp.MustCompile(`(?i)\bsender=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b`)
+	subagentContentRe = regexp.MustCompile(`(?s)\bcontent=(.*?)\s*</SYSTEM_MESSAGE>`)
+)
 
 // Extract reads transcript.jsonl and returns ONLY:
 // 1. Last maxUserTurns messages with source == "USER_EXPLICIT" && type == "USER_INPUT"
+//    (for subagents that start with a SYSTEM_MESSAGE referencing sender=<parentUUID>,
+//    follows the parent chain up to 3 hops to inherit the human's real USER_EXPLICIT messages
+//    plus the subagent's initial task brief).
 // 2. Last maxPriorTools tool call signatures (name + sanitized args) from PLANNER_RESPONSE
 // It explicitly discards all GENERIC tool outputs, thinking blocks, and assistant prose.
 func Extract(transcriptPath, fallbackLastUserInput string, maxUserTurns, maxPriorTools int) CleanContext {
@@ -48,39 +56,59 @@ func Extract(transcriptPath, fallbackLastUserInput string, maxUserTurns, maxPrio
 	if maxPriorTools <= 0 {
 		maxPriorTools = 12
 	}
+	return extractRecursive(transcriptPath, fallbackLastUserInput, maxUserTurns, maxPriorTools, 0, map[string]bool{})
+}
 
+func extractRecursive(transcriptPath, fallbackLastUserInput string, maxUserTurns, maxPriorTools, depth int, visited map[string]bool) CleanContext {
 	var ctx CleanContext
+	var parentUUID string
+	var subagentBrief string
+
 	if transcriptPath != "" {
-		if f, err := os.Open(transcriptPath); err == nil {
-			defer f.Close()
-			scanner := bufio.NewScanner(f)
-			// Allow large JSONL lines (e.g. truncated output lines) up to 4MB without failing.
-			scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
-			for scanner.Scan() {
-				line := scanner.Bytes()
-				if len(line) == 0 {
-					continue
-				}
-				var step rawStep
-				if err := json.Unmarshal(line, &step); err != nil {
-					continue
-				}
-				// ONLY genuine explicit user messages.
-				if step.Source == "USER_EXPLICIT" && step.Type == "USER_INPUT" {
-					msg := cleanUserMessage(step.Content)
-					if msg != "" {
-						ctx.UserMessages = append(ctx.UserMessages, truncate(msg, 1500))
+		cleanPath := filepath.Clean(transcriptPath)
+		if !visited[cleanPath] {
+			visited[cleanPath] = true
+			if f, err := os.Open(cleanPath); err == nil {
+				defer f.Close()
+				scanner := bufio.NewScanner(f)
+				// Allow large JSONL lines (e.g. truncated output lines) up to 4MB without failing.
+				scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+				for scanner.Scan() {
+					line := scanner.Bytes()
+					if len(line) == 0 {
+						continue
 					}
-					continue
-				}
-				// ONLY tool call names + compact args (NEVER thinking, NEVER GENERIC outputs).
-				if step.Type == "PLANNER_RESPONSE" && len(step.ToolCalls) > 0 {
-					for _, tc := range step.ToolCalls {
-						ctx.PriorToolCalls = append(ctx.PriorToolCalls, ToolCallRef{
-							Step: step.StepIndex,
-							Name: tc.Name,
-							Args: summarizeArgs(tc.Args),
-						})
+					var step rawStep
+					if err := json.Unmarshal(line, &step); err != nil {
+						continue
+					}
+					// ONLY genuine explicit user messages.
+					if step.Source == "USER_EXPLICIT" && step.Type == "USER_INPUT" {
+						msg := cleanUserMessage(step.Content)
+						if msg != "" {
+							ctx.UserMessages = append(ctx.UserMessages, truncate(msg, 1500))
+						}
+						continue
+					}
+					// Subagent step 0 carries the parent sender UUID and the delegated task brief.
+					if step.StepIndex == 0 && step.Source == "SYSTEM" && step.Type == "SYSTEM_MESSAGE" {
+						if m := subagentSenderRe.FindStringSubmatch(step.Content); len(m) == 2 {
+							parentUUID = m[1]
+						}
+						if m := subagentContentRe.FindStringSubmatch(step.Content); len(m) == 2 {
+							subagentBrief = strings.TrimSpace(m[1])
+						}
+						continue
+					}
+					// ONLY tool call names + compact args from the target conversation (NEVER thinking, NEVER GENERIC outputs).
+					if depth == 0 && step.Type == "PLANNER_RESPONSE" && len(step.ToolCalls) > 0 {
+						for _, tc := range step.ToolCalls {
+							ctx.PriorToolCalls = append(ctx.PriorToolCalls, ToolCallRef{
+								Step: step.StepIndex,
+								Name: tc.Name,
+								Args: summarizeArgs(tc.Args),
+							})
+						}
 					}
 				}
 			}
@@ -88,10 +116,29 @@ func Extract(transcriptPath, fallbackLastUserInput string, maxUserTurns, maxPrio
 	}
 
 	// Ensure fallbackLastUserInput is represented if transcript wasn't flushed yet.
-	if fallback := cleanUserMessage(fallbackLastUserInput); fallback != "" {
-		fb := truncate(fallback, 1500)
-		if len(ctx.UserMessages) == 0 || ctx.UserMessages[len(ctx.UserMessages)-1] != fb {
-			ctx.UserMessages = append(ctx.UserMessages, fb)
+	if depth == 0 {
+		if fallback := cleanUserMessage(fallbackLastUserInput); fallback != "" {
+			fb := truncate(fallback, 1500)
+			if len(ctx.UserMessages) == 0 || ctx.UserMessages[len(ctx.UserMessages)-1] != fb {
+				ctx.UserMessages = append(ctx.UserMessages, fb)
+			}
+		}
+	}
+
+	// If this conversation is a subagent with no direct USER_EXPLICIT turns of its own,
+	// inherit the parent conversation's real USER_EXPLICIT messages (up to 3 hops) plus
+	// this subagent's delegated brief so Stage 4 sees the user's actual authorization.
+	if len(ctx.UserMessages) == 0 && parentUUID != "" && depth < 3 {
+		if parentPath := siblingTranscriptPath(transcriptPath, parentUUID); parentPath != "" {
+			parentCtx := extractRecursive(parentPath, "", maxUserTurns, 0, depth+1, visited)
+			ctx.UserMessages = append(ctx.UserMessages, parentCtx.UserMessages...)
+		}
+	}
+	if depth == 0 && subagentBrief != "" {
+		briefLine := "[Subagent task brief] " + truncate(subagentBrief, 1200)
+		// Append brief as the latest scope marker when the subagent has no direct user turns (or alongside parent intent).
+		if len(ctx.UserMessages) == 0 || parentUUID != "" {
+			ctx.UserMessages = append(ctx.UserMessages, briefLine)
 		}
 	}
 
@@ -110,6 +157,29 @@ func Extract(transcriptPath, fallbackLastUserInput string, maxUserTurns, maxPrio
 		ctx.PriorToolCalls = ctx.PriorToolCalls[len(ctx.PriorToolCalls)-maxPriorTools:]
 	}
 	return ctx
+}
+
+// siblingTranscriptPath resolves <brainDir>/<parentUUID>/.system_generated/logs/transcript.jsonl
+// strictly from a validated UUID sibling of transcriptPath (no path traversal possible).
+func siblingTranscriptPath(transcriptPath, parentUUID string) string {
+	if transcriptPath == "" || parentUUID == "" {
+		return ""
+	}
+	if strings.ContainsAny(parentUUID, `/\..`) {
+		return ""
+	}
+	logsDir := filepath.Dir(filepath.Clean(transcriptPath))
+	sysGenDir := filepath.Dir(logsDir)
+	convDir := filepath.Dir(sysGenDir)
+	brainDir := filepath.Dir(convDir)
+	if !strings.EqualFold(filepath.Base(logsDir), "logs") || !strings.EqualFold(filepath.Base(sysGenDir), ".system_generated") {
+		return ""
+	}
+	cand := filepath.Join(brainDir, parentUUID, ".system_generated", "logs", "transcript.jsonl")
+	if _, err := os.Stat(cand); err == nil {
+		return cand
+	}
+	return ""
 }
 
 func cleanUserMessage(raw string) string {

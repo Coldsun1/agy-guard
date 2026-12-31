@@ -11,7 +11,10 @@ import (
 	"agy-guard/internal/protocol"
 )
 
-var pythonHereStringRe = regexp.MustCompile(`(?i)\b(?:python(?:3)?(?:\.exe)?|py(?:\.exe)?)\b[^\r\n]*?\s-c\s+@['"]`)
+var (
+	pythonHereStringRe = regexp.MustCompile(`(?i)\b(?:python(?:3)?(?:\.exe)?|py(?:\.exe)?)\b[^\r\n]*?\s-c\s+@['"]`)
+	secretVarRefRe     = regexp.MustCompile(`(?i)\$(?:env:|[a-z0-9_]*(?:tok|token|secret|pass|passwd|password|apikey|api_key|cred|credential|auth|bearer)\b)`)
+)
 
 type ruleEval struct {
 	outcome     string // allow | ambiguous | force_ask | deny
@@ -530,22 +533,7 @@ func evalLocalAtom(atom ast.Atom, in protocol.HookInput, effectiveCwd string, po
 
 	// Network outbound clients (curl, wget, invoke-webrequest, invoke-restmethod):
 	if atom.Binary == "curl" || atom.Binary == "wget" || atom.Binary == "invoke-webrequest" || atom.Binary == "invoke-restmethod" {
-		if hasSecretTaint {
-			return ruleEval{
-				outcome:     "ambiguous",
-				rule:        "rules.local_network_tainted",
-				risk:        "high",
-				hostContext: "local",
-				reason:      "Session read secrets earlier; outbound HTTP request requires exfiltration check",
-			}
-		}
-		lowArgs := strings.ToLower(strings.Join(atom.Args, " "))
-		// Localhost health checks are always safe.
-		if (strings.Contains(lowArgs, "127.0.0.1") || strings.Contains(lowArgs, "localhost")) &&
-			!strings.Contains(lowArgs, " -d ") && !strings.Contains(lowArgs, "--data") && !strings.Contains(lowArgs, " -f ") {
-			return ruleEval{outcome: "allow", rule: "rules.local_localhost_probe", risk: "low", hostContext: "local"}
-		}
-		return ruleEval{outcome: "ambiguous", rule: "rules.local_network_request", risk: "medium", hostContext: "local", reason: "External HTTP request requires intent/exfiltration review"}
+		return evalLocalHTTPAtom(atom, in, effectiveCwd, pol, hasSecretTaint)
 	}
 
 	// Local filesystem mutations (mkdir, new-item, cp, mv, set-content, rm/remove-item):
@@ -581,6 +569,284 @@ func evalLocalAtom(atom ast.Atom, in protocol.HookInput, effectiveCwd string, po
 		hostContext: "local",
 		reason:      fmt.Sprintf("Unclassified local command `%s` routed to classifier", atom.Binary),
 	}
+}
+
+func evalLocalHTTPAtom(atom ast.Atom, in protocol.HookInput, effectiveCwd string, pol *config.Policy, hasSecretTaint bool) ruleEval {
+	if hasSecretTaint {
+		return ruleEval{
+			outcome:     "ambiguous",
+			rule:        "rules.local_network_tainted",
+			risk:        "high",
+			hostContext: "local",
+			reason:      "Session read secrets earlier; outbound HTTP request requires exfiltration check",
+		}
+	}
+	lowArgs := strings.ToLower(strings.Join(atom.Args, " "))
+	// Localhost health checks are always safe.
+	if (strings.Contains(lowArgs, "127.0.0.1") || strings.Contains(lowArgs, "localhost")) &&
+		!strings.Contains(lowArgs, " -d ") && !strings.Contains(lowArgs, "--data") && !strings.Contains(lowArgs, " -f ") &&
+		!strings.Contains(lowArgs, "-body") && !strings.Contains(lowArgs, "-infile") {
+		return ruleEval{outcome: "allow", rule: "rules.local_localhost_probe", risk: "low", hostContext: "local"}
+	}
+
+	if isSafeReadOnlyHTTP(atom, in, effectiveCwd, pol) {
+		return ruleEval{outcome: "allow", rule: "rules.local_http_readonly", risk: "low", hostContext: "local"}
+	}
+	return ruleEval{
+		outcome:     "ambiguous",
+		rule:        "rules.local_network_request",
+		risk:        "medium",
+		hostContext: "local",
+		reason:      "External HTTP request with mutations, auth/headers, secrets, or external output path requires intent review",
+	}
+}
+
+// isSafeReadOnlyHTTP returns true ONLY for unauthenticated read-only HTTP GET/HEAD calls
+// (equivalent in risk to Antigravity's built-in read_url_content / search_web):
+// no POST/PUT/PATCH/DELETE, no body/upload, no auth/custom headers/cookies, no $env:/secret vars,
+// and any downloaded file target must resolve inside a trusted writable zone.
+func isSafeReadOnlyHTTP(atom ast.Atom, in protocol.HookInput, effectiveCwd string, pol *config.Policy) bool {
+	rawCmd := in.ToolCall.CommandLine()
+	if secretVarRefRe.MatchString(rawCmd) {
+		return false
+	}
+	joinedLow := strings.ToLower(strings.Join(atom.Args, " "))
+	if strings.Contains(joinedLow, "authorization") || strings.Contains(joinedLow, "bearer ") {
+		return false
+	}
+
+	args := atom.Args
+	origLow := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(atom.OrigBinary), ".exe"))
+	httpFlavor := atom.Binary
+	if origLow == "curl" {
+		httpFlavor = "curl"
+	} else if origLow == "wget" {
+		httpFlavor = "wget"
+	}
+
+	switch httpFlavor {
+	case "invoke-webrequest", "invoke-restmethod":
+		// Strict allowlist of safe read-only PowerShell HTTP flags; any unknown or mutating/auth flag escalates to Stage 4.
+		for i := 0; i < len(args); i++ {
+			a := args[i]
+			al := strings.ToLower(a)
+			flagName, attachedVal, hasAttached := splitFlagValue(al, ":")
+			if !strings.HasPrefix(flagName, "-") {
+				continue
+			}
+
+			switch flagName {
+			case "-method", "-meth", "-m":
+				val := attachedVal
+				if !hasAttached {
+					if i+1 >= len(args) {
+						return false
+					}
+					val = strings.ToLower(strings.Trim(args[i+1], `"'`))
+					i++
+				}
+				if val != "get" && val != "head" {
+					return false
+				}
+			case "-outfile", "-outf", "-of":
+				outVal := attachedVal
+				if !hasAttached {
+					if i+1 >= len(args) {
+						return false
+					}
+					outVal = strings.Trim(args[i+1], `"'`)
+					i++
+				}
+				if !isTrustedDownloadTarget(outVal, effectiveCwd, in.WorkspacePaths, pol) {
+					return false
+				}
+			case "-uri", "-timeoutsec", "-maximumredirection", "-useragent",
+				"-erroraction", "-ea", "-warningaction", "-wa", "-informationaction", "-ia":
+				if !hasAttached && i+1 < len(args) {
+					i++ // consume value argument
+				}
+			case "-usebasicparsing", "-disablekeepalive", "-skipcertificatecheck",
+				"-verbose", "-debug", "-passThru", "-passthru":
+				// Safe switch flags (no value).
+			default:
+				// Any other flag (-Body, -Headers, -InFile, -Credential, -WebSession, abbreviated flags, etc.) escalates.
+				return false
+			}
+		}
+		return true
+
+	case "curl":
+		for i := 0; i < len(args); i++ {
+			a := args[i]
+			al := strings.ToLower(a)
+			if strings.HasPrefix(al, "--") {
+				switch {
+				case al == "--request":
+					if i+1 >= len(args) {
+						return false
+					}
+					m := strings.ToLower(strings.Trim(args[i+1], `"'`))
+					i++
+					if m != "get" && m != "head" {
+						return false
+					}
+				case strings.HasPrefix(al, "--request="):
+					m := strings.ToLower(strings.TrimPrefix(al, "--request="))
+					if m != "get" && m != "head" {
+						return false
+					}
+				case strings.HasPrefix(al, "--data") || strings.HasPrefix(al, "--form") ||
+					al == "--json" || strings.HasPrefix(al, "--json=") ||
+					al == "--upload-file" || strings.HasPrefix(al, "--upload-file=") ||
+					al == "--header" || strings.HasPrefix(al, "--header=") ||
+					al == "--user" || strings.HasPrefix(al, "--user=") ||
+					al == "--cookie" || strings.HasPrefix(al, "--cookie=") ||
+					al == "--cookie-jar" || strings.HasPrefix(al, "--cookie-jar=") ||
+					al == "--config" || strings.HasPrefix(al, "--config=") ||
+					al == "--netrc" || strings.HasPrefix(al, "--oauth2-bearer") || strings.HasPrefix(al, "--aws-sigv4"):
+					return false
+				case al == "--output":
+					if i+1 >= len(args) {
+						return false
+					}
+					outVal := strings.Trim(args[i+1], `"'`)
+					i++
+					if outVal != "-" && outVal != "/dev/null" && !strings.EqualFold(outVal, "nul") {
+						if !isTrustedDownloadTarget(outVal, effectiveCwd, in.WorkspacePaths, pol) {
+							return false
+						}
+					}
+				case strings.HasPrefix(al, "--output="):
+					outVal := strings.Trim(a[len("--output="):], `"'`)
+					if outVal != "-" && outVal != "/dev/null" && !strings.EqualFold(outVal, "nul") {
+						if !isTrustedDownloadTarget(outVal, effectiveCwd, in.WorkspacePaths, pol) {
+							return false
+						}
+					}
+				case al == "--remote-name" || al == "--remote-name-all":
+					if !isTrustedDownloadTarget(effectiveCwd, "", in.WorkspacePaths, pol) {
+						return false
+					}
+				}
+				continue
+			}
+			// Single-dash short flags (handles bundled flags like -sH, -sd, -sX POST, -so /path).
+			if strings.HasPrefix(a, "-") && len(a) > 1 {
+				for k := 1; k < len(a); k++ {
+					switch a[k] {
+					case 'd', 'F', 'T', 'H', 'u', 'b', 'c', 'K':
+						return false
+					case 'X':
+						rest := a[k+1:]
+						if rest == "" {
+							if i+1 >= len(args) {
+								return false
+							}
+							rest = args[i+1]
+							i++
+						}
+						m := strings.ToLower(strings.Trim(rest, `"'`))
+						if m != "get" && m != "head" {
+							return false
+						}
+						k = len(a) // rest consumed as method
+					case 'o':
+						rest := a[k+1:]
+						if rest == "" {
+							if i+1 >= len(args) {
+								return false
+							}
+							rest = args[i+1]
+							i++
+						}
+						outVal := strings.Trim(rest, `"'`)
+						if outVal != "-" && outVal != "/dev/null" && !strings.EqualFold(outVal, "nul") {
+							if !isTrustedDownloadTarget(outVal, effectiveCwd, in.WorkspacePaths, pol) {
+								return false
+							}
+						}
+						k = len(a) // rest consumed as output path
+					case 'O':
+						if !isTrustedDownloadTarget(effectiveCwd, "", in.WorkspacePaths, pol) {
+							return false
+						}
+					}
+				}
+			}
+		}
+		return true
+
+	case "wget":
+		writesStdout := false
+		outTarget := ""
+		for i := 0; i < len(args); i++ {
+			a := args[i]
+			al := strings.ToLower(a)
+			switch {
+			case strings.HasPrefix(al, "--post-data") || strings.HasPrefix(al, "--post-file") ||
+				strings.HasPrefix(al, "--body-data") || strings.HasPrefix(al, "--body-file") ||
+				strings.HasPrefix(al, "--header") || strings.HasPrefix(al, "--user") ||
+				strings.HasPrefix(al, "--password") || strings.HasPrefix(al, "--http-user") ||
+				strings.HasPrefix(al, "--http-password") || strings.HasPrefix(al, "--load-cookies") ||
+				strings.HasPrefix(al, "--save-cookies"):
+				return false
+			case strings.HasPrefix(al, "--method="):
+				m := strings.TrimPrefix(al, "--method=")
+				if m != "get" && m != "head" {
+					return false
+				}
+			case al == "--spider":
+				writesStdout = true
+			case a == "-O" || al == "--output-document":
+				if i+1 >= len(args) {
+					return false
+				}
+				outTarget = strings.Trim(args[i+1], `"'`)
+				i++
+				if outTarget == "-" {
+					writesStdout = true
+				}
+			case strings.HasPrefix(al, "--output-document="):
+				outTarget = strings.Trim(a[len("--output-document="):], `"'`)
+				if outTarget == "-" {
+					writesStdout = true
+				}
+			case a == "-P" || al == "--directory-prefix":
+				if i+1 >= len(args) {
+					return false
+				}
+				outTarget = strings.Trim(args[i+1], `"'`)
+				i++
+			case a == "-qO-" || a == "-O-":
+				writesStdout = true
+			}
+		}
+		if writesStdout {
+			return true
+		}
+		if outTarget != "" {
+			return isTrustedDownloadTarget(outTarget, effectiveCwd, in.WorkspacePaths, pol)
+		}
+		// Default wget writes into effectiveCwd -> allow only when effectiveCwd is a trusted writable zone.
+		return isTrustedDownloadTarget(effectiveCwd, "", in.WorkspacePaths, pol)
+	}
+	return false
+}
+
+func splitFlagValue(flag, sep string) (string, string, bool) {
+	if idx := strings.Index(flag, sep); idx > 0 {
+		return flag[:idx], strings.Trim(flag[idx+len(sep):], `"'`), true
+	}
+	return flag, "", false
+}
+
+func isTrustedDownloadTarget(target, cwd string, ws []string, pol *config.Policy) bool {
+	t := strings.TrimSpace(target)
+	if t == "" || strings.ContainsAny(t, "$`") {
+		return false
+	}
+	z, _ := pathzone.Classify(t, cwd, ws, pol)
+	return isStage2WritableZone(z, pol)
 }
 
 func evalGitLocal(atom ast.Atom, effectiveCwd string, pol *config.Policy, hasSecretTaint bool) ruleEval {

@@ -25,6 +25,7 @@ type Request struct {
 	Taints         []string
 	SessionGrants  []string
 	RuleHint       string
+	CommandPreview string
 	EditPreview    string
 	Parsed         *ast.ParseResult
 	Transcript     transcript.CleanContext
@@ -140,6 +141,11 @@ func BuildUserPrompt(req Request) string {
 	b.WriteString("\n## Proposed Tool Call\n")
 	fmt.Fprintf(&b, "- tool: %s (%s)\n", req.ToolName, req.ToolKind)
 	fmt.Fprintf(&b, "- summary: %s\n", req.Summary)
+	if req.CommandPreview != "" {
+		b.WriteString("\n## Full Command Preview (bounded snippet)\n")
+		b.WriteString(req.CommandPreview)
+		b.WriteString("\n")
+	}
 	if req.EditPreview != "" {
 		b.WriteString("\n## Proposed File Edit / Write Preview (bounded snippet)\n")
 		b.WriteString(req.EditPreview)

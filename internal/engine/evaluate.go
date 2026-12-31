@@ -239,6 +239,7 @@ func (e *Engine) EvaluatePreToolUse(ctx context.Context, in protocol.HookInput) 
 		Taints:         taints,
 		SessionGrants:  e.State.ActiveGrantDescriptions(in.ConversationID, pol.SessionGrants),
 		RuleHint:       r2.rule + ": " + r2.reason,
+		CommandPreview: extractCommandPreview(in.ToolCall, kind),
 		EditPreview:    extractEditPreview(in.ToolCall, kind),
 		Parsed:         parsed,
 		Transcript:     cleanCtx,
@@ -354,6 +355,21 @@ func summarizeToolCall(tc protocol.ToolCall, kind protocol.ToolKind) string {
 		}
 		return fmt.Sprintf("%s(%s)", tc.Name, s)
 	}
+}
+
+func extractCommandPreview(tc protocol.ToolCall, kind protocol.ToolKind) string {
+	if kind != protocol.ToolShellExec {
+		return ""
+	}
+	cmd := tc.CommandLine()
+	if len(cmd) <= 220 {
+		return ""
+	}
+	const maxLen = 2000
+	if len(cmd) > maxLen {
+		return cmd[:maxLen] + "...<truncated>"
+	}
+	return cmd
 }
 
 func extractEditPreview(tc protocol.ToolCall, kind protocol.ToolKind) string {

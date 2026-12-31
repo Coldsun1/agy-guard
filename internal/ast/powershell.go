@@ -435,12 +435,15 @@ func normalizePSCommand(raw string) string {
 		s = filepath.Base(strings.ReplaceAll(s, `\`, `/`))
 	}
 	s = strings.ToLower(s)
+	hadExt := strings.HasSuffix(s, ".exe") || strings.HasSuffix(s, ".cmd") || strings.HasSuffix(s, ".bat") || strings.HasSuffix(s, ".ps1")
 	s = strings.TrimSuffix(s, ".exe")
 	s = strings.TrimSuffix(s, ".cmd")
 	s = strings.TrimSuffix(s, ".bat")
 	s = strings.TrimSuffix(s, ".ps1")
-	if canon, ok := psAliases[s]; ok {
-		return canon
+	if !hadExt {
+		if canon, ok := psAliases[s]; ok {
+			return canon
+		}
 	}
 	return s
 }

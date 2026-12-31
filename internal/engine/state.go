@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -10,6 +11,31 @@ import (
 	"agy-guard/internal/pathzone"
 	"agy-guard/internal/protocol"
 )
+
+var (
+	// Boundary-aware secret file detectors so PowerShell properties like `$pages.Keys` or `$item.key`,
+	// `.env.example`, or words like `environmental` / `-UseDefaultCredentials` NEVER trigger false read_secrets taint.
+	secretEnvFileRe   = regexp.MustCompile(`(?i)(?:^|[\s"'/\\=:])\.env(?:\.[a-z0-9_-]+)?(?:$|[\s"'` + "`" + `,;)\]}])`)
+	secretKeyFileRe   = regexp.MustCompile(`(?i)(?:^|[\s"'/\\=:])[^$\s"'/\\]+\.(?:pem|key|p12|pfx|kdbx|jks)(?:$|[\s"'` + "`" + `,;)\]}])`)
+	secretNamedFileRe = regexp.MustCompile(`(?i)(?:^|[\s"'/\\=:])(?:auth\.json|id_rsa|id_ed25519|credentials\.json|secrets\.(?:json|ya?ml)|\.netrc|_netrc|\.git-credentials|\.ops_credentials[^\s"'` + "`" + `,;)\]}]*|\.aws[/\\]credentials)(?:$|[\s"'` + "`" + `,;)\]}])`)
+)
+
+func commandMentionsSecretFile(cmd string) bool {
+	for _, m := range secretEnvFileRe.FindAllString(cmd, -1) {
+		ml := strings.ToLower(strings.Trim(m, " \t\r\n\"'`=,;)]}/\\:"))
+		if strings.HasSuffix(ml, ".example") || strings.HasSuffix(ml, ".sample") || strings.HasSuffix(ml, ".template") {
+			continue
+		}
+		return true
+	}
+	if secretKeyFileRe.MatchString(cmd) {
+		return true
+	}
+	if secretNamedFileRe.MatchString(cmd) {
+		return true
+	}
+	return false
+}
 
 // PendingPrompt records a tool call that agy-guard escalated to force_ask
 // so PostToolUse can detect when the user approved it.
@@ -109,12 +135,10 @@ func (s *StateStore) ObserveTaint(in protocol.HookInput, kind protocol.ToolKind,
 			}
 		}
 	case protocol.ToolShellExec:
-		cmdLow := strings.ToLower(in.ToolCall.CommandLine())
-		for _, tok := range []string{".env", ".pem", ".key", "auth.json", "credentials", "id_rsa", "id_ed25519"} {
-			if strings.Contains(cmdLow, tok) {
-				st.ReadSecrets = true
-				break
-			}
+		cmdRaw := in.ToolCall.CommandLine()
+		cmdLow := strings.ToLower(cmdRaw)
+		if commandMentionsSecretFile(cmdRaw) {
+			st.ReadSecrets = true
 		}
 		for _, tok := range []string{"curl ", "wget ", "invoke-webrequest", "invoke-restmethod", "irm ", "iwr "} {
 			if strings.Contains(cmdLow, tok) {
