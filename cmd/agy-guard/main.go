@@ -129,17 +129,34 @@ func runHook(args []string) {
 
 	// PreToolUse: prefer warm daemon (5ms fast path + warm Codex app-server + session taint state).
 	if info, err := ipc.EnsureDaemon(policyPath); err == nil {
+		callStart := time.Now()
 		resp, err := ipc.Call(info, ipc.RPCRequest{Action: "pre", HookInput: &in}, 15*time.Second)
 		if err == nil && resp.OK && resp.Report != nil {
 			_, _ = os.Stdout.Write(append(resp.Report.Output.MarshalStrict(), '\n'))
 			os.Exit(0)
 		}
+		// If the daemon exited right as we dialed (<500ms), reconnect once; if the RPC timed out,
+		// fail closed directly instead of spawning an in-process codex/powershell fallback storm.
+		if time.Since(callStart) < 500*time.Millisecond {
+			if info2, err2 := ipc.EnsureDaemon(policyPath); err2 == nil {
+				if resp2, err3 := ipc.Call(info2, ipc.RPCRequest{Action: "pre", HookInput: &in}, 14*time.Second); err3 == nil && resp2.OK && resp2.Report != nil {
+					_, _ = os.Stdout.Write(append(resp2.Report.Output.MarshalStrict(), '\n'))
+					os.Exit(0)
+				}
+			}
+		}
+		out := protocol.PreToolUseOutput{
+			Decision: protocol.DecisionForceAsk,
+			Reason:   fmt.Sprintf("agy-guard daemon RPC failed (%v) — failing closed to ask approval", err),
+		}
+		_, _ = os.Stdout.Write(append(out.MarshalStrict(), '\n'))
+		os.Exit(0)
 	}
 
-	// In-process fallback if daemon cannot start — still strictly fail-closed!
+	// In-process fallback ONLY if daemon could not start at all — strictly bounded and fail-closed.
 	eng, cleanup := buildEngine(policyPath)
 	defer cleanup()
-	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	rep := eng.EvaluatePreToolUse(ctx, in)
 	_, _ = os.Stdout.Write(append(rep.Output.MarshalStrict(), '\n'))
@@ -177,6 +194,14 @@ func runDaemon(args []string) {
 	fs := flag.NewFlagSet("daemon", flag.ExitOnError)
 	policyPath := fs.String("policy", config.DefaultPolicyPath(), "path to policy.yaml")
 	_ = fs.Parse(args)
+
+	releaseSingleton, acquired := ipc.AcquireDaemonSingleton()
+	if !acquired {
+		// Another agy-guard daemon already owns this install directory; exit cleanly without
+		// spawning codex.exe/powershell.exe or overwriting daemon.json.
+		return
+	}
+	defer releaseSingleton()
 
 	eng, cleanup := buildEngine(*policyPath)
 	defer cleanup()
@@ -245,6 +270,8 @@ func handleConn(conn net.Conn, token string, info ipc.DaemonInfo, started time.T
 	}
 
 	switch req.Action {
+	case "ping":
+		writeRPC(conn, ipc.RPCResponse{OK: true})
 	case "status":
 		pol := eng.Watcher.Get()
 		clsState := "disabled"

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -18,45 +19,96 @@ import (
 	"golang.org/x/sys/windows/registry"
 
 	"agy-guard/internal/config"
+	"agy-guard/internal/procgroup"
 )
 
+const maxConcurrentCodexTurns = 16
+
+var errCodexClosed = errors.New("codex app-server connection closed")
+
 type warmThread struct {
+	gen      uint64
 	threadID string
 	model    string
 	tier     string
 	turns    int
 	lastUsed time.Time
+	inUse    bool
 }
 
-// CodexClassifier runs a warm local `codex.exe app-server --listen stdio://` child process
+type rpcResponse struct {
+	result json.RawMessage
+	err    error
+}
+
+type pendingRPC struct {
+	gen uint64
+	ch  chan rpcResponse
+}
+
+type turnOutcome struct {
+	status    string
+	errJSON   string
+	finalText string
+	delta     string
+	err       error
+}
+
+type turnState struct {
+	gen       uint64
+	deltaBuf  strings.Builder
+	finalText string
+	done      chan turnOutcome
+}
+
+// CodexClassifier runs ONE warm local `codex.exe app-server --listen stdio://` child process
 // backed by the user's ChatGPT subscription (no API key billing, ephemeral threads, strict JSON outputSchema).
+//
+// Concurrency model:
+//   - A single background readLoop goroutine multiplexes JSON-RPC responses by `id` and
+//     turn notifications by `threadId`, allowing up to maxConcurrentCodexTurns parallel
+//     classifications over ONE codex.exe process without holding a lock across LLM latency.
+//   - A single caller timing out ONLY unsubscribes its own ephemeral thread and never
+//     kills codex.exe for other concurrent subagents.
+//   - Health() never blocks on in-flight LLM turns.
 type CodexClassifier struct {
-	mu          sync.Mutex
+	startMu sync.Mutex // serializes starting/restarting codex.exe only
+	writeMu sync.Mutex // serializes writing single JSON lines to stdin only
+
+	mu          sync.Mutex // guards in-memory state maps and process metadata (never held across waits)
 	codexPath   string
 	cmd         *exec.Cmd
 	stdin       io.WriteCloser
-	stdout      *bufio.Reader
+	gen         uint64
 	reqID       int64
 	initialized bool
 	lastErr     string
+	pending     map[int64]pendingRPC
+	activeTurns map[string]*turnState
 	threads     map[string]*warmThread
+
+	sem chan struct{} // bounds total concurrent in-flight turns
+
+	// startHook allows unit tests to inject an in-memory JSON-RPC transport.
+	startHook func(cfgPath string) (io.WriteCloser, io.ReadCloser, *exec.Cmd, string, error)
 }
 
 func NewCodexClassifier(explicitPath string) *CodexClassifier {
 	return &CodexClassifier{
-		codexPath: explicitPath,
-		threads:   map[string]*warmThread{},
+		codexPath:   explicitPath,
+		pending:     map[int64]pendingRPC{},
+		activeTurns: map[string]*turnState{},
+		threads:     map[string]*warmThread{},
+		sem:         make(chan struct{}, maxConcurrentCodexTurns),
 	}
 }
 
 // WarmUp asynchronously starts codex app-server so the first Stage 4 call pays zero spawn latency.
 func (c *CodexClassifier) WarmUp() {
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		_ = c.ensureStartedLocked(ctx, c.codexPath)
+		_, _ = c.ensureStarted(ctx, c.codexPath)
 	}()
 }
 
@@ -120,52 +172,85 @@ func DiscoverCodexExe(explicit string) (string, error) {
 	return "", fmt.Errorf("codex.exe not found in PATH or WindowsApps registry")
 }
 
+// Health returns classifier state immediately without ever blocking on in-flight LLM calls.
 func (c *CodexClassifier) Health() string {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.initialized && c.cmd != nil && c.cmd.Process != nil && c.cmd.ProcessState == nil {
-		return "warm (" + filepath.Base(c.codexPath) + ")"
+	initialized := c.initialized
+	codexPath := c.codexPath
+	lastErr := c.lastErr
+	c.mu.Unlock()
+
+	if initialized {
+		return "warm (" + filepath.Base(codexPath) + ")"
 	}
-	if c.lastErr != "" {
-		return "cold/error: " + c.lastErr
+	if lastErr != "" {
+		return "cold/error: " + lastErr
 	}
-	if p, err := DiscoverCodexExe(c.codexPath); err == nil {
+	if p, err := DiscoverCodexExe(codexPath); err == nil {
 		return "ready (" + p + ")"
 	}
 	return "unavailable"
 }
 
 func (c *CodexClassifier) Close() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.resetLocked()
+	c.startMu.Lock()
+	defer c.startMu.Unlock()
+	c.killProcess(errCodexClosed)
 }
 
-func (c *CodexClassifier) resetLocked() {
-	if c.stdin != nil {
-		_ = c.stdin.Close()
-		c.stdin = nil
-	}
-	if c.cmd != nil && c.cmd.Process != nil {
-		_ = c.cmd.Process.Kill()
-		_, _ = c.cmd.Process.Wait()
-	}
+func (c *CodexClassifier) killProcess(reason error) {
+	c.mu.Lock()
+	cmd := c.cmd
+	stdin := c.stdin
+	gen := c.gen
 	c.cmd = nil
-	c.stdout = nil
+	c.stdin = nil
 	c.initialized = false
 	c.threads = map[string]*warmThread{}
+	c.failAllForGenLocked(gen, reason)
+	c.mu.Unlock()
+
+	if stdin != nil {
+		_ = stdin.Close()
+	}
+	if cmd != nil && cmd.Process != nil {
+		_ = cmd.Process.Kill()
+		_, _ = cmd.Process.Wait()
+	}
 }
 
-func (c *CodexClassifier) ensureStartedLocked(ctx context.Context, cfgPath string) error {
-	if c.initialized && c.cmd != nil && c.cmd.Process != nil && c.cmd.ProcessState == nil {
-		return nil
+func (c *CodexClassifier) failAllForGenLocked(gen uint64, reason error) {
+	if reason == nil {
+		reason = errCodexClosed
+	}
+	for id, p := range c.pending {
+		if p.gen == gen {
+			delete(c.pending, id)
+			select {
+			case p.ch <- rpcResponse{err: reason}:
+			default:
+			}
+		}
+	}
+	for tid, ts := range c.activeTurns {
+		if ts.gen == gen {
+			delete(c.activeTurns, tid)
+			select {
+			case ts.done <- turnOutcome{err: reason}:
+			default:
+			}
+		}
+	}
+}
+
+func (c *CodexClassifier) spawnProcess(cfgPath string) (io.WriteCloser, io.ReadCloser, *exec.Cmd, string, error) {
+	if c.startHook != nil {
+		return c.startHook(cfgPath)
 	}
 	exe, err := DiscoverCodexExe(firstNonEmpty(cfgPath, c.codexPath))
 	if err != nil {
-		c.lastErr = err.Error()
-		return err
+		return nil, nil, nil, "", err
 	}
-	c.codexPath = exe
 
 	// Strip MCP servers & multi-agent overhead so classifier threads stay light and fast.
 	cmd := exec.Command(exe,
@@ -190,60 +275,329 @@ func (c *CodexClassifier) ensureStartedLocked(ctx context.Context, cfgPath strin
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
-		c.lastErr = err.Error()
-		return err
+		return nil, nil, nil, "", err
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		c.lastErr = err.Error()
-		return err
+		return nil, nil, nil, "", err
 	}
 	cmd.Stderr = io.Discard
 
 	if err := cmd.Start(); err != nil {
-		c.lastErr = err.Error()
-		return err
+		return nil, nil, nil, "", err
 	}
+	procgroup.AssignChild(cmd.Process)
+	return stdin, stdout, cmd, exe, nil
+}
+
+func (c *CodexClassifier) ensureStarted(ctx context.Context, cfgPath string) (uint64, error) {
+	// Fast lock-free-of-I/O check.
+	c.mu.Lock()
+	if c.initialized && c.stdin != nil {
+		gen := c.gen
+		c.mu.Unlock()
+		return gen, nil
+	}
+	c.mu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+
+	c.startMu.Lock()
+	defer c.startMu.Unlock()
+
+	// Double-check after acquiring startMu (another goroutine may have just started it).
+	c.mu.Lock()
+	if c.initialized && c.stdin != nil {
+		gen := c.gen
+		c.mu.Unlock()
+		return gen, nil
+	}
+	c.mu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+
+	// Clean up any dead remnants before spawning fresh.
+	c.killProcess(errCodexClosed)
+
+	stdin, stdout, cmd, exe, err := c.spawnProcess(cfgPath)
+	if err != nil {
+		c.mu.Lock()
+		c.lastErr = err.Error()
+		c.mu.Unlock()
+		return 0, err
+	}
+
+	c.mu.Lock()
+	c.gen++
+	gen := c.gen
+	c.codexPath = exe
 	c.cmd = cmd
 	c.stdin = stdin
-	c.stdout = bufio.NewReaderSize(stdout, 512*1024)
+	c.initialized = false
+	c.mu.Unlock()
 
-	initID, err := c.sendLocked("initialize", map[string]interface{}{
+	go c.readLoop(gen, stdout)
+
+	initCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+
+	if _, err := c.callRPC(initCtx, gen, "initialize", map[string]interface{}{
 		"clientInfo": map[string]string{
 			"name":    "agy-guard",
-			"version": "0.1.0",
+			"version": "0.2.0",
 		},
-	}, false)
+	}); err != nil {
+		c.killProcess(err)
+		c.mu.Lock()
+		c.lastErr = err.Error()
+		c.mu.Unlock()
+		return 0, fmt.Errorf("codex initialize failed: %w", err)
+	}
+	if err := c.sendNotification(gen, "initialized", map[string]interface{}{}); err != nil {
+		c.killProcess(err)
+		c.mu.Lock()
+		c.lastErr = err.Error()
+		c.mu.Unlock()
+		return 0, err
+	}
+
+	c.mu.Lock()
+	if c.gen == gen && c.stdin != nil {
+		c.initialized = true
+		c.lastErr = ""
+		c.mu.Unlock()
+		return gen, nil
+	}
+	c.mu.Unlock()
+	return 0, errCodexClosed
+}
+
+func (c *CodexClassifier) readLoop(gen uint64, stdout io.ReadCloser) {
+	defer stdout.Close()
+	rd := bufio.NewReaderSize(stdout, 512*1024)
+	for {
+		line, err := rd.ReadBytes('\n')
+		if err != nil {
+			c.mu.Lock()
+			if c.gen == gen {
+				c.initialized = false
+				c.stdin = nil
+				c.cmd = nil
+				c.threads = map[string]*warmThread{}
+				c.lastErr = fmt.Sprintf("codex app-server exited: %v", err)
+				c.failAllForGenLocked(gen, fmt.Errorf("codex app-server exited: %w", err))
+			}
+			c.mu.Unlock()
+			return
+		}
+
+		var env struct {
+			ID     *int64          `json:"id"`
+			Method string          `json:"method"`
+			Result json.RawMessage `json:"result"`
+			Params json.RawMessage `json:"params"`
+			Error  *struct {
+				Code    int    `json:"code"`
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if json.Unmarshal(line, &env) != nil {
+			continue
+		}
+
+		// 1. JSON-RPC response to a request we sent.
+		if env.ID != nil && env.Method == "" {
+			c.mu.Lock()
+			p, ok := c.pending[*env.ID]
+			if ok && p.gen == gen {
+				delete(c.pending, *env.ID)
+			} else {
+				ok = false
+			}
+			c.mu.Unlock()
+			if ok {
+				var respErr error
+				if env.Error != nil {
+					respErr = fmt.Errorf("rpc error %d: %s", env.Error.Code, env.Error.Message)
+				}
+				p.ch <- rpcResponse{result: env.Result, err: respErr}
+			}
+			continue
+		}
+
+		// 2. Multiplexed streaming notifications keyed by threadId.
+		switch env.Method {
+		case "item/agentMessage/delta":
+			var d struct {
+				ThreadID string `json:"threadId"`
+				Delta    string `json:"delta"`
+			}
+			if json.Unmarshal(env.Params, &d) == nil && d.ThreadID != "" {
+				c.mu.Lock()
+				if ts := c.activeTurns[d.ThreadID]; ts != nil && ts.gen == gen {
+					ts.deltaBuf.WriteString(d.Delta)
+				}
+				c.mu.Unlock()
+			}
+		case "item/completed":
+			var ic struct {
+				ThreadID string `json:"threadId"`
+				Item     struct {
+					Type string `json:"type"`
+					Text string `json:"text"`
+				} `json:"item"`
+			}
+			if json.Unmarshal(env.Params, &ic) == nil && ic.ThreadID != "" && ic.Item.Type == "agentMessage" && ic.Item.Text != "" {
+				c.mu.Lock()
+				if ts := c.activeTurns[ic.ThreadID]; ts != nil && ts.gen == gen {
+					ts.finalText = ic.Item.Text
+				}
+				c.mu.Unlock()
+			}
+		case "turn/completed":
+			var tc struct {
+				ThreadID string `json:"threadId"`
+				Turn     struct {
+					Status string          `json:"status"`
+					Error  json.RawMessage `json:"error"`
+				} `json:"turn"`
+			}
+			if json.Unmarshal(env.Params, &tc) == nil && tc.ThreadID != "" {
+				c.mu.Lock()
+				ts := c.activeTurns[tc.ThreadID]
+				if ts != nil && ts.gen == gen {
+					delete(c.activeTurns, tc.ThreadID)
+				} else {
+					ts = nil
+				}
+				c.mu.Unlock()
+				if ts != nil {
+					ts.done <- turnOutcome{
+						status:    tc.Turn.Status,
+						errJSON:   string(tc.Turn.Error),
+						finalText: ts.finalText,
+						delta:     ts.deltaBuf.String(),
+					}
+				}
+			}
+		}
+	}
+}
+
+func (c *CodexClassifier) callRPC(ctx context.Context, gen uint64, method string, params interface{}) (json.RawMessage, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	ch := make(chan rpcResponse, 1)
+
+	c.writeMu.Lock()
+	c.mu.Lock()
+	if c.gen != gen || c.stdin == nil {
+		c.mu.Unlock()
+		c.writeMu.Unlock()
+		return nil, errCodexClosed
+	}
+	c.reqID++
+	id := c.reqID
+	c.pending[id] = pendingRPC{gen: gen, ch: ch}
+	stdin := c.stdin
+	c.mu.Unlock()
+
+	msg := map[string]interface{}{
+		"jsonrpc": "2.0",
+		"id":      id,
+		"method":  method,
+	}
+	if params != nil {
+		msg["params"] = params
+	}
+	b, err := json.Marshal(msg)
+	if err == nil {
+		_, err = stdin.Write(append(b, '\n'))
+	}
+	c.writeMu.Unlock()
+
 	if err != nil {
-		c.resetLocked()
-		c.lastErr = err.Error()
+		c.mu.Lock()
+		delete(c.pending, id)
+		c.mu.Unlock()
+		return nil, err
+	}
+
+	select {
+	case <-ctx.Done():
+		c.mu.Lock()
+		delete(c.pending, id)
+		c.mu.Unlock()
+		return nil, ctx.Err()
+	case resp := <-ch:
+		return resp.result, resp.err
+	}
+}
+
+func (c *CodexClassifier) sendNotification(gen uint64, method string, params interface{}) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+
+	c.mu.Lock()
+	if c.gen != gen || c.stdin == nil {
+		c.mu.Unlock()
+		return errCodexClosed
+	}
+	stdin := c.stdin
+	c.mu.Unlock()
+
+	msg := map[string]interface{}{
+		"jsonrpc": "2.0",
+		"method":  method,
+	}
+	if params != nil {
+		msg["params"] = params
+	}
+	b, err := json.Marshal(msg)
+	if err != nil {
 		return err
 	}
-	if _, err := c.readResponseLocked(ctx, initID); err != nil {
-		c.resetLocked()
-		c.lastErr = err.Error()
-		return fmt.Errorf("codex initialize failed: %w", err)
+	_, err = stdin.Write(append(b, '\n'))
+	return err
+}
+
+func (c *CodexClassifier) unsubscribeAsync(gen uint64, threadID string) {
+	if threadID == "" {
+		return
 	}
-	if _, err := c.sendLocked("initialized", map[string]interface{}{}, true); err != nil {
-		c.resetLocked()
-		c.lastErr = err.Error()
-		return err
-	}
-	c.initialized = true
-	c.lastErr = ""
-	return nil
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_, _ = c.callRPC(ctx, gen, "thread/unsubscribe", map[string]interface{}{"threadId": threadID})
+	}()
 }
 
 // Classify executes Stage 4a (fast model) and optionally Stage 4b (tie-breaker on medium-risk soft-denies).
+// Multiple subagents run concurrently over one shared codex.exe process.
 func (c *CodexClassifier) Classify(ctx context.Context, req Request) (Verdict, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return Verdict{}, err
+	}
+
+	// Acquire bounded concurrency slot while respecting caller deadline.
+	select {
+	case c.sem <- struct{}{}:
+		defer func() { <-c.sem }()
+	case <-ctx.Done():
+		return Verdict{}, ctx.Err()
+	}
 
 	cfg := config.DefaultPolicy().Classifier
 	if req.Policy != nil {
 		cfg = req.Policy.Classifier
 	}
-	if err := c.ensureStartedLocked(ctx, cfg.CodexPath); err != nil {
+	gen, err := c.ensureStarted(ctx, cfg.CodexPath)
+	if err != nil {
 		return Verdict{}, err
 	}
 
@@ -256,17 +610,24 @@ func (c *CodexClassifier) Classify(ctx context.Context, req Request) (Verdict, e
 		convKey = "_default"
 	}
 
-	v1, err := c.runWarmStage1Locked(ctx, convKey, fastModel, fastEffort, cfg.FastServiceTier, prompt)
+	v1, err := c.runWarmStage1(ctx, gen, convKey, fastModel, fastEffort, cfg.FastServiceTier, prompt)
 	if err != nil {
-		// One clean restart retry if the child process dropped mid-session and we still have time.
-		if ctx.Err() == nil {
-			c.resetLocked()
-			if err2 := c.ensureStartedLocked(ctx, cfg.CodexPath); err2 == nil {
-				v1, err = c.runWarmStage1Locked(ctx, convKey, fastModel, fastEffort, cfg.FastServiceTier, prompt)
+		// Retry ONCE only if the codex process itself crashed (NOT on caller deadline timeout)
+		// and the caller still has enough budget left.
+		if ctx.Err() == nil && isTransportCrash(err) {
+			if dl, ok := ctx.Deadline(); !ok || time.Until(dl) > 3*time.Second {
+				if gen2, err2 := c.ensureStarted(ctx, cfg.CodexPath); err2 == nil {
+					gen = gen2
+					v1, err = c.runWarmStage1(ctx, gen, convKey, fastModel, fastEffort, cfg.FastServiceTier, prompt)
+				}
 			}
 		}
 		if err != nil {
-			c.lastErr = err.Error()
+			if ctx.Err() == nil {
+				c.mu.Lock()
+				c.lastErr = err.Error()
+				c.mu.Unlock()
+			}
 			return Verdict{}, err
 		}
 	}
@@ -279,7 +640,7 @@ func (c *CodexClassifier) Classify(ctx context.Context, req Request) (Verdict, e
 			tbEffort := firstNonEmpty(cfg.TieBreakerEffort, "low")
 			tbPrompt := fmt.Sprintf("%s\n## Stage 1 Flag\n- verdict: %s\n- risk: %s\n- category: %s\n- reason: %s\n",
 				prompt, v1.Verdict, v1.Risk, v1.Category, v1.Reason)
-			if v2, err2 := c.runFreshTurnLocked(ctx, tbModel, tbEffort, "", TieBreakerSystemPrompt, tbPrompt); err2 == nil {
+			if v2, err2 := c.runFreshTurn(ctx, gen, tbModel, tbEffort, "", TieBreakerSystemPrompt, tbPrompt); err2 == nil {
 				return v2, nil
 			}
 		}
@@ -288,35 +649,115 @@ func (c *CodexClassifier) Classify(ctx context.Context, req Request) (Verdict, e
 	return v1, nil
 }
 
-// runWarmStage1Locked reuses one ephemeral thread per Antigravity conversationId (rotating every 15 turns
-// or 15 minutes idle) so prompt caching cuts latency ~2x (~2.4s vs ~4.5s) with zero cross-conversation leakage.
-func (c *CodexClassifier) runWarmStage1Locked(ctx context.Context, convKey, model, effort, serviceTier, userPrompt string) (Verdict, error) {
-	wt := c.threads[convKey]
-	if wt != nil && (wt.model != model || wt.tier != serviceTier || wt.turns >= 15 || time.Since(wt.lastUsed) > 15*time.Minute) {
-		_, _ = c.sendLocked("thread/unsubscribe", map[string]interface{}{"threadId": wt.threadID}, false)
-		delete(c.threads, convKey)
-		wt = nil
+func isTransportCrash(err error) bool {
+	if err == nil {
+		return false
 	}
-	if wt == nil {
-		tid, err := c.startThreadLocked(ctx, model, serviceTier, BaseSystemPrompt)
+	if errors.Is(err, errCodexClosed) || errors.Is(err, io.EOF) {
+		return true
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "exited") || strings.Contains(low, "broken pipe") || strings.Contains(low, "connection closed")
+}
+
+// runWarmStage1 reuses one ephemeral thread per Antigravity conversationId when idle,
+// or uses a fresh ephemeral thread immediately if the same conversation already has an
+// in-flight turn (zero blocking across parallel calls).
+func (c *CodexClassifier) runWarmStage1(ctx context.Context, gen uint64, convKey, model, effort, serviceTier, userPrompt string) (Verdict, error) {
+	now := time.Now()
+	var claimed *warmThread
+	var staleIDs []string
+	var staleGen uint64
+	busySameConv := false
+
+	c.mu.Lock()
+	for k, wt := range c.threads {
+		if !wt.inUse && (wt.gen != gen || time.Since(wt.lastUsed) > 15*time.Minute) {
+			if wt.gen == gen {
+				staleIDs = append(staleIDs, wt.threadID)
+				staleGen = wt.gen
+			}
+			delete(c.threads, k)
+		}
+	}
+	if wt, ok := c.threads[convKey]; ok {
+		if wt.inUse {
+			busySameConv = true
+		} else if wt.gen != gen || wt.model != model || wt.tier != serviceTier || wt.turns >= 15 || now.Sub(wt.lastUsed) > 15*time.Minute {
+			if wt.gen == gen {
+				staleIDs = append(staleIDs, wt.threadID)
+				staleGen = wt.gen
+			}
+			delete(c.threads, convKey)
+		} else {
+			wt.inUse = true
+			claimed = wt
+		}
+	}
+	c.mu.Unlock()
+
+	for _, id := range staleIDs {
+		c.unsubscribeAsync(staleGen, id)
+	}
+
+	wrapped := "INDEPENDENT CLASSIFICATION REQUEST — evaluate ONLY this proposed tool call:\n\n" + userPrompt
+
+	if busySameConv {
+		return c.runFreshTurn(ctx, gen, model, effort, serviceTier, BaseSystemPrompt, wrapped)
+	}
+
+	if claimed == nil {
+		tid, err := c.startThread(ctx, gen, model, serviceTier, BaseSystemPrompt)
 		if err != nil {
 			return Verdict{}, err
 		}
-		wt = &warmThread{threadID: tid, model: model, tier: serviceTier, lastUsed: time.Now()}
-		c.threads[convKey] = wt
+		v, err := c.execTurnOnThread(ctx, gen, tid, model, effort, serviceTier, wrapped)
+		if err != nil {
+			c.unsubscribeAsync(gen, tid)
+			return Verdict{}, err
+		}
+		// Cache as warm thread if no other goroutine populated convKey first.
+		keepCached := false
+		c.mu.Lock()
+		if c.gen == gen {
+			if _, exists := c.threads[convKey]; !exists {
+				c.threads[convKey] = &warmThread{
+					gen:      gen,
+					threadID: tid,
+					model:    model,
+					tier:     serviceTier,
+					turns:    1,
+					lastUsed: time.Now(),
+					inUse:    false,
+				}
+				keepCached = true
+			}
+		}
+		c.mu.Unlock()
+		if !keepCached {
+			c.unsubscribeAsync(gen, tid)
+		}
+		return v, nil
 	}
-	wrapped := "INDEPENDENT CLASSIFICATION REQUEST — evaluate ONLY this proposed tool call:\n\n" + userPrompt
-	v, err := c.execTurnOnThreadLocked(ctx, wt.threadID, model, effort, serviceTier, wrapped)
+
+	v, err := c.execTurnOnThread(ctx, gen, claimed.threadID, model, effort, serviceTier, wrapped)
+	c.mu.Lock()
 	if err != nil {
-		delete(c.threads, convKey)
+		if cur, ok := c.threads[convKey]; ok && cur == claimed {
+			delete(c.threads, convKey)
+		}
+		c.mu.Unlock()
+		c.unsubscribeAsync(gen, claimed.threadID)
 		return Verdict{}, err
 	}
-	wt.turns++
-	wt.lastUsed = time.Now()
+	claimed.turns++
+	claimed.lastUsed = time.Now()
+	claimed.inUse = false
+	c.mu.Unlock()
 	return v, nil
 }
 
-func (c *CodexClassifier) startThreadLocked(ctx context.Context, model, serviceTier, sysPrompt string) (string, error) {
+func (c *CodexClassifier) startThread(ctx context.Context, gen uint64, model, serviceTier, sysPrompt string) (string, error) {
 	threadParams := map[string]interface{}{
 		"model":            model,
 		"ephemeral":        true,
@@ -327,11 +768,7 @@ func (c *CodexClassifier) startThreadLocked(ctx context.Context, model, serviceT
 	if serviceTier != "" {
 		threadParams["serviceTier"] = serviceTier
 	}
-	tidReq, err := c.sendLocked("thread/start", threadParams, false)
-	if err != nil {
-		return "", err
-	}
-	tresp, err := c.readResponseLocked(ctx, tidReq)
+	tresp, err := c.callRPC(ctx, gen, "thread/start", threadParams)
 	if err != nil {
 		return "", fmt.Errorf("thread/start: %w", err)
 	}
@@ -346,18 +783,27 @@ func (c *CodexClassifier) startThreadLocked(ctx context.Context, model, serviceT
 	return parsedThread.Thread.ID, nil
 }
 
-func (c *CodexClassifier) runFreshTurnLocked(ctx context.Context, model, effort, serviceTier, sysPrompt, userPrompt string) (Verdict, error) {
-	threadID, err := c.startThreadLocked(ctx, model, serviceTier, sysPrompt)
+func (c *CodexClassifier) runFreshTurn(ctx context.Context, gen uint64, model, effort, serviceTier, sysPrompt, userPrompt string) (Verdict, error) {
+	threadID, err := c.startThread(ctx, gen, model, serviceTier, sysPrompt)
 	if err != nil {
 		return Verdict{}, err
 	}
-	defer func() {
-		_, _ = c.sendLocked("thread/unsubscribe", map[string]interface{}{"threadId": threadID}, false)
-	}()
-	return c.execTurnOnThreadLocked(ctx, threadID, model, effort, serviceTier, userPrompt)
+	defer c.unsubscribeAsync(gen, threadID)
+	return c.execTurnOnThread(ctx, gen, threadID, model, effort, serviceTier, userPrompt)
 }
 
-func (c *CodexClassifier) execTurnOnThreadLocked(ctx context.Context, threadID, model, effort, serviceTier, userPrompt string) (Verdict, error) {
+func (c *CodexClassifier) execTurnOnThread(ctx context.Context, gen uint64, threadID, model, effort, serviceTier, userPrompt string) (Verdict, error) {
+	ts := &turnState{
+		gen:  gen,
+		done: make(chan turnOutcome, 1),
+	}
+	c.mu.Lock()
+	if c.gen != gen || c.stdin == nil {
+		c.mu.Unlock()
+		return Verdict{}, errCodexClosed
+	}
+	c.activeTurns[threadID] = ts
+	c.mu.Unlock()
 
 	turnParams := map[string]interface{}{
 		"threadId": threadID,
@@ -376,137 +822,35 @@ func (c *CodexClassifier) execTurnOnThreadLocked(ctx context.Context, threadID, 
 	if serviceTier != "" {
 		turnParams["serviceTierForTurn"] = serviceTier
 	}
-	turnReq, err := c.sendLocked("turn/start", turnParams, false)
-	if err != nil {
-		return Verdict{}, err
-	}
-	if _, err := c.readResponseLocked(ctx, turnReq); err != nil {
+	if _, err := c.callRPC(ctx, gen, "turn/start", turnParams); err != nil {
+		c.mu.Lock()
+		if c.activeTurns[threadID] == ts {
+			delete(c.activeTurns, threadID)
+		}
+		c.mu.Unlock()
 		return Verdict{}, fmt.Errorf("turn/start: %w", err)
 	}
 
-	var deltaBuf strings.Builder
-	var finalText string
-	for {
-		rawLine, err := c.readLineWithContextLocked(ctx)
-		if err != nil {
-			return Verdict{}, err
-		}
-		var env struct {
-			Method string          `json:"method"`
-			Params json.RawMessage `json:"params"`
-		}
-		if json.Unmarshal(rawLine, &env) != nil || env.Method == "" {
-			continue
-		}
-		switch env.Method {
-		case "item/agentMessage/delta":
-			var d struct {
-				ThreadID string `json:"threadId"`
-				Delta    string `json:"delta"`
-			}
-			if json.Unmarshal(env.Params, &d) == nil && d.ThreadID == threadID {
-				deltaBuf.WriteString(d.Delta)
-			}
-		case "item/completed":
-			var ic struct {
-				ThreadID string `json:"threadId"`
-				Item     struct {
-					Type string `json:"type"`
-					Text string `json:"text"`
-				} `json:"item"`
-			}
-			if json.Unmarshal(env.Params, &ic) == nil && ic.ThreadID == threadID && ic.Item.Type == "agentMessage" && ic.Item.Text != "" {
-				finalText = ic.Item.Text
-			}
-		case "turn/completed":
-			var tc struct {
-				ThreadID string `json:"threadId"`
-				Turn     struct {
-					Status string          `json:"status"`
-					Error  json.RawMessage `json:"error"`
-				} `json:"turn"`
-			}
-			if json.Unmarshal(env.Params, &tc) == nil && tc.ThreadID == threadID {
-				if tc.Turn.Status != "completed" {
-					return Verdict{}, fmt.Errorf("codex turn %s: %s", tc.Turn.Status, string(tc.Turn.Error))
-				}
-				txt := finalText
-				if txt == "" {
-					txt = deltaBuf.String()
-				}
-				return ParseVerdictJSON(txt, model)
-			}
-		}
-	}
-}
-
-func (c *CodexClassifier) sendLocked(method string, params interface{}, isNotif bool) (int64, error) {
-	msg := map[string]interface{}{
-		"jsonrpc": "2.0",
-		"method":  method,
-	}
-	var id int64
-	if !isNotif {
-		c.reqID++
-		id = c.reqID
-		msg["id"] = id
-	}
-	if params != nil {
-		msg["params"] = params
-	}
-	b, err := json.Marshal(msg)
-	if err != nil {
-		return 0, err
-	}
-	if _, err := c.stdin.Write(append(b, '\n')); err != nil {
-		return 0, err
-	}
-	return id, nil
-}
-
-func (c *CodexClassifier) readResponseLocked(ctx context.Context, wantID int64) (json.RawMessage, error) {
-	for {
-		line, err := c.readLineWithContextLocked(ctx)
-		if err != nil {
-			return nil, err
-		}
-		var resp struct {
-			ID     *int64          `json:"id"`
-			Result json.RawMessage `json:"result"`
-			Error  *struct {
-				Code    int    `json:"code"`
-				Message string `json:"message"`
-			} `json:"error"`
-		}
-		if json.Unmarshal(line, &resp) != nil {
-			continue
-		}
-		if resp.ID != nil && *resp.ID == wantID {
-			if resp.Error != nil {
-				return nil, fmt.Errorf("rpc error %d: %s", resp.Error.Code, resp.Error.Message)
-			}
-			return resp.Result, nil
-		}
-	}
-}
-
-func (c *CodexClassifier) readLineWithContextLocked(ctx context.Context) ([]byte, error) {
-	type res struct {
-		b   []byte
-		err error
-	}
-	ch := make(chan res, 1)
-	go func() {
-		line, err := c.stdout.ReadBytes('\n')
-		ch <- res{line, err}
-	}()
 	select {
 	case <-ctx.Done():
-		// Reset child on cancellation so stale stream messages don't desync subsequent calls.
-		c.resetLocked()
-		return nil, ctx.Err()
-	case r := <-ch:
-		return r.b, r.err
+		c.mu.Lock()
+		if c.activeTurns[threadID] == ts {
+			delete(c.activeTurns, threadID)
+		}
+		c.mu.Unlock()
+		return Verdict{}, ctx.Err()
+	case out := <-ts.done:
+		if out.err != nil {
+			return Verdict{}, out.err
+		}
+		if out.status != "completed" {
+			return Verdict{}, fmt.Errorf("codex turn %s: %s", out.status, out.errJSON)
+		}
+		txt := out.finalText
+		if txt == "" {
+			txt = out.delta
+		}
+		return ParseVerdictJSON(txt, model)
 	}
 }
 

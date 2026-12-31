@@ -13,6 +13,8 @@ import (
 	"syscall"
 	"time"
 	"unicode/utf16"
+
+	"agy-guard/internal/procgroup"
 )
 
 // PowerShellWorker maintains a warm persistent Windows PowerShell 5.1 child process
@@ -191,6 +193,7 @@ func (w *PowerShellWorker) ensureStarted() error {
 	if err := cmd.Start(); err != nil {
 		return err
 	}
+	procgroup.AssignChild(cmd.Process)
 	w.cmd = cmd
 	w.stdin = stdin
 	w.stdout = bufio.NewReaderSize(stdout, 256*1024)
@@ -237,51 +240,66 @@ func (w *PowerShellWorker) Parse(raw, hostContext string, depth int) ParseResult
 		res.HasObfuscation = true
 	}
 
+	// Fast path: plain single commands with zero PowerShell metacharacters (e.g. `python "path" arg1 arg2`,
+	// `git status`, `go test ./...`) parse in pure Go in <0.05ms without contending on powershell.exe.
+	if !res.HasObfuscation {
+		if fast, ok := tryParseSimplePSCommand(trimmed, hostContext, depth); ok {
+			return fast
+		}
+	}
+
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	if err := w.ensureStarted(); err != nil {
-		res.ParseError = fmt.Sprintf("powershell ast worker start failed: %v", err)
-		return res
-	}
-
 	payload := base64.StdEncoding.EncodeToString([]byte(trimmed)) + "\n"
-	if _, err := io.WriteString(w.stdin, payload); err != nil {
-		w.resetLocked()
-		if err2 := w.ensureStarted(); err2 != nil {
-			res.ParseError = fmt.Sprintf("powershell ast worker restart failed: %v", err2)
-			return res
-		}
-		if _, err3 := io.WriteString(w.stdin, payload); err3 != nil {
-			w.resetLocked()
-			res.ParseError = fmt.Sprintf("powershell ast write failed: %v", err3)
-			return res
-		}
-	}
-
-	// Read response with a strict deadline so a wedged worker can never stall the hook.
-	type readResult struct {
-		line string
-		err  error
-	}
-	ch := make(chan readResult, 1)
-	go func() {
-		l, e := w.stdout.ReadString('\n')
-		ch <- readResult{l, e}
-	}()
-
 	var line string
-	select {
-	case rr := <-ch:
-		if rr.err != nil {
-			w.resetLocked()
-			res.ParseError = fmt.Sprintf("powershell ast read failed: %v", rr.err)
-			return res
+	var lastErr string
+
+	// Retry once cleanly if the persistent powershell.exe worker died between calls (EOF / broken pipe).
+	for attempt := 0; attempt < 2; attempt++ {
+		if err := w.ensureStarted(); err != nil {
+			lastErr = fmt.Sprintf("powershell ast worker start failed: %v", err)
+			break
 		}
-		line = strings.TrimSpace(rr.line)
-	case <-time.After(3 * time.Second):
-		w.resetLocked()
-		res.ParseError = "powershell ast worker timed out"
+		if _, err := io.WriteString(w.stdin, payload); err != nil {
+			w.resetLocked()
+			lastErr = fmt.Sprintf("powershell ast write failed: %v", err)
+			continue
+		}
+
+		// Read response with a strict deadline so a wedged worker can never stall the hook.
+		type readResult struct {
+			line string
+			err  error
+		}
+		ch := make(chan readResult, 1)
+		rd := w.stdout
+		go func() {
+			l, e := rd.ReadString('\n')
+			ch <- readResult{l, e}
+		}()
+
+		select {
+		case rr := <-ch:
+			if rr.err != nil {
+				w.resetLocked()
+				lastErr = fmt.Sprintf("powershell ast read failed: %v", rr.err)
+				continue
+			}
+			line = strings.TrimSpace(rr.line)
+			lastErr = ""
+		case <-time.After(6 * time.Second):
+			w.resetLocked()
+			lastErr = "powershell ast worker timed out"
+			// Do not burn another 6s retrying a live timeout.
+			attempt = 2
+		}
+		if lastErr == "" {
+			break
+		}
+	}
+	if lastErr != "" {
+		res.ParseError = lastErr
 		return res
 	}
 
@@ -425,4 +443,103 @@ func normalizePSCommand(raw string) string {
 		return canon
 	}
 	return s
+}
+
+// tryParseSimplePSCommand parses a single plain command containing ZERO PowerShell
+// metacharacters directly in Go (<0.05ms) without hitting the powershell.exe worker.
+// Any syntax feature (variables, pipes, chains, redirects, subexpressions, .NET calls,
+// backticks, comments, splatting, or ambiguous quoting) conservatively returns false
+// so the real .NET Parser::ParseInput handles it.
+func tryParseSimplePSCommand(trimmed, hostContext string, depth int) (ParseResult, bool) {
+	if trimmed == "" || strings.Contains(trimmed, "::") {
+		return ParseResult{}, false
+	}
+	for i := 0; i < len(trimmed); i++ {
+		switch trimmed[i] {
+		case '$', '`', ';', '|', '&', '>', '<', '(', ')', '{', '}', '[', ']', '#', '@', '\r', '\n':
+			return ParseResult{}, false
+		}
+	}
+
+	// Tokenize whitespace-separated plain arguments and cleanly delimited "..." / '...' literals.
+	var tokens []string
+	i := 0
+	n := len(trimmed)
+	for i < n {
+		for i < n && (trimmed[i] == ' ' || trimmed[i] == '\t') {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		if trimmed[i] == '"' || trimmed[i] == '\'' {
+			q := trimmed[i]
+			i++
+			start := i
+			for i < n && trimmed[i] != q {
+				// Reject backslash-escaped quotes so PS vs POSIX quote rules never diverge.
+				if trimmed[i] == '\\' && i+1 < n && trimmed[i+1] == q {
+					return ParseResult{}, false
+				}
+				i++
+			}
+			if i >= n {
+				// Unclosed quote -> let full PS parser report syntax error.
+				return ParseResult{}, false
+			}
+			tok := trimmed[start:i]
+			i++ // consume closing quote
+			// Adjacent quote or glued chars like `"foo""bar"` or `"foo"bar` -> fall back.
+			if i < n && trimmed[i] != ' ' && trimmed[i] != '\t' {
+				return ParseResult{}, false
+			}
+			tokens = append(tokens, tok)
+			continue
+		}
+		start := i
+		for i < n && trimmed[i] != ' ' && trimmed[i] != '\t' {
+			if trimmed[i] == '"' || trimmed[i] == '\'' {
+				// Mid-token quote like `--flag="val"` -> fall back to full PS parser.
+				return ParseResult{}, false
+			}
+			i++
+		}
+		tokens = append(tokens, trimmed[start:i])
+	}
+
+	if len(tokens) == 0 {
+		return ParseResult{}, false
+	}
+	orig := tokens[0]
+	// Reject dot-sourcing (`. script.ps1`), relative call ambiguity, or assignments (`a=b`).
+	if orig == "" || orig == "." || strings.Contains(orig, "=") {
+		return ParseResult{}, false
+	}
+	if idx := strings.IndexByte(orig, ':'); idx >= 0 {
+		// Allow Windows drive-letter paths like C:\tools\foo.exe; reject PS drive/scope syntax like env:foo.
+		if !(idx == 1 && len(orig) >= 3 && (orig[2] == '\\' || orig[2] == '/')) {
+			return ParseResult{}, false
+		}
+	}
+
+	norm := normalizePSCommand(orig)
+	if norm == "" || norm == "invoke-expression" || norm == "invoke-command" {
+		return ParseResult{}, false
+	}
+
+	return ParseResult{
+		Raw:     trimmed,
+		Dialect: DialectPowerShell,
+		Atoms: []Atom{
+			{
+				Raw:         trimmed,
+				Dialect:     DialectPowerShell,
+				Binary:      norm,
+				OrigBinary:  orig,
+				Args:        tokens[1:],
+				HostContext: hostContext,
+				Depth:       depth,
+			},
+		},
+	}, true
 }

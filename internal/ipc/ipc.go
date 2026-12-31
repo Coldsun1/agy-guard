@@ -29,7 +29,7 @@ type DaemonInfo struct {
 // RPCRequest is sent over localhost TCP from the thin agy-guard CLI shim to agy-guard daemon.
 type RPCRequest struct {
 	Token          string              `json:"token"`
-	Action         string              `json:"action"` // pre | post | status | shutdown | grants | grants_clear
+	Action         string              `json:"action"` // ping | pre | post | status | shutdown | grants | grants_clear
 	HookInput      *protocol.HookInput `json:"hook_input,omitempty"`
 	ConversationID string              `json:"conversation_id,omitempty"`
 }
@@ -128,11 +128,31 @@ func Call(info *DaemonInfo, req RPCRequest, timeout time.Duration) (RPCResponse,
 	return resp, nil
 }
 
-// EnsureDaemon tries connecting to an existing daemon; if unavailable, spawns `agy-guard daemon`
-// detached with CREATE_NO_WINDOW and waits briefly for it to become ready.
+// PingDaemon performs a fast, lock-free liveness check against the running daemon.
+func PingDaemon(info *DaemonInfo, timeout time.Duration) bool {
+	if info == nil || info.Addr == "" {
+		return false
+	}
+	resp, err := Call(info, RPCRequest{Action: "ping"}, timeout)
+	return err == nil && resp.OK
+}
+
+// EnsureDaemon connects to an existing daemon using a lock-free ping; if unavailable,
+// acquires a per-user startup mutex so concurrent subagent hooks spawn strictly ONE
+// detached `agy-guard daemon` instead of racing and leaking orphan processes.
 func EnsureDaemon(policyPath string) (*DaemonInfo, error) {
 	if info, err := LoadDaemonInfo(); err == nil {
-		if resp, err := Call(info, RPCRequest{Action: "status"}, 500*time.Millisecond); err == nil && resp.OK {
+		if PingDaemon(info, 500*time.Millisecond) {
+			return info, nil
+		}
+	}
+
+	unlock, _ := AcquireStartupLock(5 * time.Second)
+	defer unlock()
+
+	// Double-check inside the startup lock in case a sibling hook just started the daemon.
+	if info, err := LoadDaemonInfo(); err == nil {
+		if PingDaemon(info, 500*time.Millisecond) {
 			return info, nil
 		}
 	}
@@ -155,14 +175,14 @@ func EnsureDaemon(policyPath string) (*DaemonInfo, error) {
 	}
 	_ = cmd.Process.Release()
 
-	deadline := time.Now().Add(1800 * time.Millisecond)
+	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		time.Sleep(80 * time.Millisecond)
+		time.Sleep(60 * time.Millisecond)
 		if info, err := LoadDaemonInfo(); err == nil {
-			if resp, err := Call(info, RPCRequest{Action: "status"}, 400*time.Millisecond); err == nil && resp.OK {
+			if PingDaemon(info, 400*time.Millisecond) {
 				return info, nil
 			}
 		}
 	}
-	return nil, fmt.Errorf("daemon did not become ready within 1.8s")
+	return nil, fmt.Errorf("daemon did not become ready within 3s")
 }

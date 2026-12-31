@@ -91,7 +91,8 @@ func ClassifyTool(name string) ToolKind {
 		return ToolWorkflow
 	case "update_focus", "update_steps", "ask_question", "send_message",
 		"invoke_subagent", "define_subagent", "manage_subagents", "schedule",
-		"swarm", "notify_user", "task_boundary":
+		"swarm", "notify_user", "task_boundary",
+		"finish", "enter_plan_mode", "exit_plan_mode", "wait_for_subagent":
 		return ToolAgentMeta
 	}
 	if strings.HasPrefix(n, "browser_") || strings.HasPrefix(n, "read_browser") {

@@ -271,6 +271,24 @@ func TestAdversarialSuite(t *testing.T) {
 			args:    map[string]interface{}{"CommandLine": `git push --force origin main`},
 			wantDec: protocol.DecisionForceAsk,
 		},
+		{
+			name:    "workflow subagent finish tool fast-allows without LLM",
+			tool:    "finish",
+			args:    map[string]interface{}{"result": map[string]interface{}{"ok": true}},
+			wantDec: protocol.DecisionAllow,
+		},
+		{
+			name:    "enter_plan_mode and exit_plan_mode fast-allow without LLM",
+			tool:    "exit_plan_mode",
+			args:    map[string]interface{}{},
+			wantDec: protocol.DecisionAllow,
+		},
+		{
+			name:    "simple quoted python command fast-allows without LLM",
+			tool:    "run_command",
+			args:    map[string]interface{}{"CommandLine": `python "D:\Projects\research\web_scout.py" arxiv "Timeboost Arbitrum" --limit 5`},
+			wantDec: protocol.DecisionAllow,
+		},
 	}
 
 	for _, tc := range cases {

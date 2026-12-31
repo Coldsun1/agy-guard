@@ -13,11 +13,20 @@ $PolicyPath = Join-Path $InstallDir 'policy.yaml'
 Write-Host "[1/4] Building agy-guard.exe from $RepoRoot ..." -ForegroundColor Cyan
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 
-# Stop running daemon before replacing binary
+# Stop running daemon and any orphaned agy-guard instances + their codex app-server children before replacing binary
 if (Test-Path $BinPath) {
     try { & $BinPath stop | Out-Null } catch {}
     Start-Sleep -Milliseconds 300
 }
+Get-Process -Name agy-guard -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+try {
+    # Clean up any orphaned codex app-server processes launched by prior agy-guard daemons
+    # (strictly matching agy-guard's `-c mcp_servers={} -c features.multi_agent=false` signature, never Codex Desktop).
+    Get-CimInstance Win32_Process -Filter "Name='codex.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -like '*app-server*' -and $_.CommandLine -like '*mcp_servers={}*' -and $_.CommandLine -like '*features.multi_agent=false*' } |
+        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+} catch {}
+Start-Sleep -Milliseconds 250
 
 Push-Location $RepoRoot
 try {
