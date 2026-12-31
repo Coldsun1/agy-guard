@@ -27,14 +27,15 @@ Every tool call passes through five stages:
 
 ### Session grants
 
-When you approve a `force_ask` prompt in Antigravity, `PostToolUse` notifies the `agy-guard` daemon with the same tool call ID. The daemon mints a narrow permission grant scoped to that single conversation ID and kept in memory only. Matching follow-up calls in the same conversation fast-allow in under 10 milliseconds with zero classifier calls.
+When you approve a `force_ask` prompt in Antigravity, `PostToolUse` notifies the `agy-guard` daemon with the same tool call ID. The daemon mints a narrow permission grant scoped to that conversation tree (shared across the parent chat and any subagents it spawns, while separate top-level chats stay isolated) and kept in memory only. Matching follow-up calls in the same session fast-allow in under 10 milliseconds with zero classifier calls.
 
-Session grants cover five scopes:
+Session grants cover six scopes:
 
 - **External directory writes (`dir_write`).** Approving an edit or non-destructive file write outside your workspace grants write access to the enclosing skill or project folder if a marker file (`SKILL.md`, `.git`, `go.mod`, `package.json`, `pyproject.toml`, `Cargo.toml`, or `CMakeLists.txt`) exists within 3 parent levels, or to the immediate parent folder. Files directly inside a drive root, `$HOME`, `Desktop`, `Documents`, `Downloads`, or top-level skill containers narrow to that exact file path only.
 - **Unknown SSH host reads (`ssh_readonly`).** Approving a read-only command on an unconfigured SSH host grants read-only diagnostics on that exact host. Mutations on that host still escalate.
 - **Non-destructive SSH commands (`ssh_cmd`).** Approving a non-destructive remote command on a configured host, such as `docker compose restart`, `systemctl restart`, or `scp` upload, grants that `(host, binary, subcommand)` tuple. Destructive verbs such as `rm`, `down`, `stop`, `disable`, `reboot`, `shutdown`, `iptables`, and `dd` never mint grants.
 - **Local commands (`local_cmd`).** Approving a non-force `git push` to a protected branch grants non-force pushes for that repository only. Approving a non-destructive unclassified local binary grants that `(binary, subcommand)` tuple. Force flags and destructive subcommands still escalate.
+- **External HTTP host (`http_host`).** Approving a non-destructive external HTTP request that required review grants follow-up non-`DELETE` calls to that exact hostname unless `read_secrets` taint is active.
 - **Mutating MCP tools (`mcp_tool`).** Approving a non-destructive MCP call grants that exact `(server, tool)` pair.
 
 Five rules limit grant scope:

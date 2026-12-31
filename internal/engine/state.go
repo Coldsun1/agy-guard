@@ -10,6 +10,7 @@ import (
 	"agy-guard/internal/config"
 	"agy-guard/internal/pathzone"
 	"agy-guard/internal/protocol"
+	"agy-guard/internal/transcript"
 )
 
 var (
@@ -44,6 +45,7 @@ type PendingPrompt struct {
 	ToolName       string
 	Summary        string
 	Rule           string
+	GrantScopeID   string
 	GrantCandidate *SessionGrant
 	CreatedAt      time.Time
 }
@@ -63,16 +65,41 @@ type SessionState struct {
 
 // StateStore maintains in-memory per-conversation security state in agy-guardd.
 type StateStore struct {
-	mu       sync.Mutex
-	sessions map[string]*SessionState
-	nowFunc  func() time.Time
+	mu        sync.Mutex
+	sessions  map[string]*SessionState
+	rootCache map[string]string
+	nowFunc   func() time.Time
 }
 
 func NewStateStore() *StateStore {
 	return &StateStore{
-		sessions: map[string]*SessionState{},
-		nowFunc:  time.Now,
+		sessions:  map[string]*SessionState{},
+		rootCache: map[string]string{},
+		nowFunc:   time.Now,
 	}
+}
+
+// ResolveGrantScope returns the root conversation ID for convID so a parent chat and
+// all of its subagents share session grants, while separate top-level chats stay isolated.
+func (s *StateStore) ResolveGrantScope(convID, transcriptPath string) string {
+	if convID == "" {
+		return "_default"
+	}
+	s.mu.Lock()
+	if cached, ok := s.rootCache[convID]; ok {
+		s.mu.Unlock()
+		return cached
+	}
+	s.mu.Unlock()
+
+	if transcriptPath == "" {
+		return convID
+	}
+	root := transcript.ResolveRootConversationID(convID, transcriptPath)
+	s.mu.Lock()
+	s.rootCache[convID] = root
+	s.mu.Unlock()
+	return root
 }
 
 func (s *StateStore) now() time.Time {
@@ -100,11 +127,23 @@ func (s *StateStore) getLocked(convID string) *SessionState {
 
 // ActiveTaints returns the active taint labels for a conversation.
 func (s *StateStore) ActiveTaints(convID string) []string {
+	return s.ActiveTaintsForTree(convID, convID)
+}
+
+// ActiveTaintsForTree returns active taint labels for convID, also inheriting read_secrets
+// from rootConvID so a subagent spawned by a secret-tainted parent cannot bypass exfil checks.
+func (s *StateStore) ActiveTaintsForTree(convID, rootConvID string) []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	st := s.getLocked(convID)
+	readSecrets := st.ReadSecrets
+	if !readSecrets && rootConvID != "" && rootConvID != convID {
+		if rootSt, ok := s.sessions[rootConvID]; ok && rootSt.ReadSecrets {
+			readSecrets = true
+		}
+	}
 	var out []string
-	if st.ReadSecrets {
+	if readSecrets {
 		out = append(out, "read_secrets")
 	}
 	if st.UntrustedWeb {
@@ -166,7 +205,7 @@ func (s *StateStore) CheckCircuitBreaker(convID string, cfg config.CircuitBreake
 // RecordPreDecision records block counts and pending force_ask prompts for PostToolUse correlation.
 // PendingPrompts and GrantCandidate are only stored when effectiveDecision actually prompts the user
 // (so shadow mode never fakes user approval or mints grants).
-func (s *StateStore) RecordPreDecision(convID, toolCallID, toolName, summary, rule, engineDecision, effectiveDecision string, grantCandidate *SessionGrant) {
+func (s *StateStore) RecordPreDecision(convID, grantScopeID, toolCallID, toolName, summary, rule, engineDecision, effectiveDecision string, grantCandidate *SessionGrant) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	st := s.getLocked(convID)
@@ -195,11 +234,15 @@ func (s *StateStore) RecordPreDecision(convID, toolCallID, toolName, summary, ru
 			cp := *grantCandidate
 			candCopy = &cp
 		}
+		if grantScopeID == "" {
+			grantScopeID = convID
+		}
 		st.PendingPrompts[toolCallID] = PendingPrompt{
 			ToolCallID:     toolCallID,
 			ToolName:       toolName,
 			Summary:        summary,
 			Rule:           rule,
+			GrantScopeID:   grantScopeID,
 			GrantCandidate: candCopy,
 			CreatedAt:      now,
 		}
@@ -207,7 +250,8 @@ func (s *StateStore) RecordPreDecision(convID, toolCallID, toolName, summary, ru
 }
 
 // ObservePostTool checks whether toolCallID was previously force_ask'd (meaning the user approved it),
-// and mints/refreshes any eligible conversation-scoped SessionGrant.
+// and mints/refreshes any eligible SessionGrant on the conversation tree's root scope so both the
+// parent chat and all sibling/child subagents immediately share the approval.
 func (s *StateStore) ObservePostTool(convID, toolCallID string, cfg config.SessionGrantsConfig) (PendingPrompt, bool, *SessionGrant) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -224,17 +268,22 @@ func (s *StateStore) ObservePostTool(convID, toolCallID string, cfg config.Sessi
 
 	var minted *SessionGrant
 	if cfg.Enabled && p.GrantCandidate != nil {
-		s.pruneExpiredGrantsLocked(st, cfg.TTLMinutes)
+		scopeID := p.GrantScopeID
+		if scopeID == "" {
+			scopeID = convID
+		}
+		grantSt := s.getLocked(scopeID)
+		s.pruneExpiredGrantsLocked(grantSt, cfg.TTLMinutes)
 		now := s.now()
 		cand := *p.GrantCandidate
 		cand.LastUsed = now
 
 		updated := false
-		for i := range st.Grants {
-			if st.Grants[i].Key == cand.Key {
-				st.Grants[i].LastUsed = now
-				st.Grants[i].Description = cand.Description
-				cp := st.Grants[i]
+		for i := range grantSt.Grants {
+			if grantSt.Grants[i].Key == cand.Key {
+				grantSt.Grants[i].LastUsed = now
+				grantSt.Grants[i].Description = cand.Description
+				cp := grantSt.Grants[i]
 				minted = &cp
 				updated = true
 				break
@@ -247,17 +296,17 @@ func (s *StateStore) ObservePostTool(convID, toolCallID string, cfg config.Sessi
 			if maxGrants <= 0 {
 				maxGrants = 32
 			}
-			if len(st.Grants) >= maxGrants {
+			if len(grantSt.Grants) >= maxGrants {
 				// Evict the least-recently-used grant.
 				oldestIdx := 0
-				for i := 1; i < len(st.Grants); i++ {
-					if st.Grants[i].LastUsed.Before(st.Grants[oldestIdx].LastUsed) {
+				for i := 1; i < len(grantSt.Grants); i++ {
+					if grantSt.Grants[i].LastUsed.Before(grantSt.Grants[oldestIdx].LastUsed) {
 						oldestIdx = i
 					}
 				}
-				st.Grants = append(st.Grants[:oldestIdx], st.Grants[oldestIdx+1:]...)
+				grantSt.Grants = append(grantSt.Grants[:oldestIdx], grantSt.Grants[oldestIdx+1:]...)
 			}
-			st.Grants = append(st.Grants, cand)
+			grantSt.Grants = append(grantSt.Grants, cand)
 			cp := cand
 			minted = &cp
 		}

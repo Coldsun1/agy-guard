@@ -2,8 +2,10 @@ package engine
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -13,7 +15,9 @@ import (
 	"agy-guard/internal/protocol"
 )
 
-// GrantKind identifies the scope of a conversation-only session grant.
+var httpURLRe = regexp.MustCompile(`https?://[^\s"'` + "`" + `<>)\]}]+`)
+
+// GrantKind identifies the scope of a conversation-tree session grant.
 type GrantKind string
 
 const (
@@ -21,6 +25,7 @@ const (
 	GrantSSHReadOnly GrantKind = "ssh_readonly"
 	GrantSSHCmd      GrantKind = "ssh_cmd"
 	GrantLocalCmd    GrantKind = "local_cmd"
+	GrantHTTPHost    GrantKind = "http_host"
 	GrantMCPTool     GrantKind = "mcp_tool"
 )
 
@@ -427,6 +432,22 @@ func buildSingleAtomGrantCandidate(atom ast.Atom, ev ruleEval, in protocol.HookI
 			Binary:      atom.Binary,
 			Subcmd:      sub,
 		}
+
+	case "rules.local_network_request":
+		if hasSecretTaint || isDestructiveHTTPDelete(atom) {
+			return nil
+		}
+		hosts := extractHTTPHosts(atom, in.ToolCall.CommandLine())
+		if len(hosts) != 1 {
+			return nil
+		}
+		host := hosts[0]
+		return &SessionGrant{
+			Kind:        GrantHTTPHost,
+			Key:         "http_host|" + host,
+			Description: fmt.Sprintf("HTTP requests to %s", host),
+			Host:        host,
+		}
 	}
 
 	return nil
@@ -666,8 +687,65 @@ func matchLocalAtomBody(atom ast.Atom, ev ruleEval, in protocol.HookInput, effec
 				return []int{i}, true
 			}
 		}
+
+	case "rules.local_network_request":
+		if hasSecretTaint || isDestructiveHTTPDelete(atom) {
+			return nil, false
+		}
+		hosts := extractHTTPHosts(atom, in.ToolCall.CommandLine())
+		if len(hosts) == 0 {
+			return nil, false
+		}
+		// Every destination host referenced by the command must be covered by an active GrantHTTPHost.
+		var matched []int
+		for _, h := range hosts {
+			idx := -1
+			for i, g := range grants {
+				if g.Kind == GrantHTTPHost && g.Host == h {
+					idx = i
+					break
+				}
+			}
+			if idx < 0 {
+				return nil, false
+			}
+			matched = append(matched, idx)
+		}
+		return uniqueInts(matched), true
 	}
 	return nil, false
+}
+
+func isDestructiveHTTPDelete(atom ast.Atom) bool {
+	joined := strings.ToLower(strings.Join(atom.Args, " "))
+	return strings.Contains(joined, "-method delete") || strings.Contains(joined, "-method:delete") ||
+		strings.Contains(joined, "-x delete") || strings.Contains(joined, "--request delete") ||
+		strings.Contains(joined, "--request=delete") || strings.Contains(joined, "--method=delete")
+}
+
+func extractHTTPHosts(atom ast.Atom, rawCmd string) []string {
+	seen := map[string]bool{}
+	var hosts []string
+	addFrom := func(s string) {
+		for _, m := range httpURLRe.FindAllString(s, -1) {
+			u, err := url.Parse(strings.TrimRight(m, ".,;"))
+			if err != nil || u.Hostname() == "" {
+				continue
+			}
+			h := strings.ToLower(u.Hostname())
+			if !seen[h] {
+				seen[h] = true
+				hosts = append(hosts, h)
+			}
+		}
+	}
+	for _, a := range atom.Args {
+		addFrom(a)
+	}
+	if len(hosts) == 0 {
+		addFrom(rawCmd)
+	}
+	return hosts
 }
 
 func makeDirWriteGrant(norm string) *SessionGrant {

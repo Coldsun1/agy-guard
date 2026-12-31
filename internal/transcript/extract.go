@@ -159,6 +159,67 @@ func extractRecursive(transcriptPath, fallbackLastUserInput string, maxUserTurns
 	return ctx
 }
 
+// ResolveRootConversationID returns the root human conversation ID for a conversation tree.
+// For top-level chats it returns conversationID unchanged; for subagents whose step 0 is a
+// SYSTEM_MESSAGE with sender=<parentUUID>, it follows the parent chain (up to 4 hops, reading
+// only line 1 of each transcript) so a parent chat and all its subagents share one session scope
+// while separate top-level chats stay completely isolated.
+func ResolveRootConversationID(conversationID, transcriptPath string) string {
+	if conversationID == "" {
+		return "_default"
+	}
+	if transcriptPath == "" {
+		return conversationID
+	}
+	curID := conversationID
+	curPath := filepath.Clean(transcriptPath)
+	visited := map[string]bool{curPath: true}
+
+	for hop := 0; hop < 4; hop++ {
+		parentUUID := readStep0SenderUUID(curPath)
+		if parentUUID == "" {
+			return curID
+		}
+		parentPath := siblingTranscriptPath(curPath, parentUUID)
+		if parentPath == "" || visited[parentPath] {
+			// Even if the parent file isn't on disk yet, we still know the parent UUID.
+			return parentUUID
+		}
+		visited[parentPath] = true
+		curID = parentUUID
+		curPath = parentPath
+	}
+	return curID
+}
+
+func readStep0SenderUUID(transcriptPath string) string {
+	f, err := os.Open(transcriptPath)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 32*1024), 1024*1024)
+	for sc.Scan() {
+		line := sc.Bytes()
+		if len(line) == 0 {
+			continue
+		}
+		var step rawStep
+		if err := json.Unmarshal(line, &step); err != nil {
+			return ""
+		}
+		if step.StepIndex == 0 && step.Source == "SYSTEM" && step.Type == "SYSTEM_MESSAGE" {
+			if m := subagentSenderRe.FindStringSubmatch(step.Content); len(m) == 2 {
+				return m[1]
+			}
+		}
+		// Only step 0 carries the subagent delegation header; stop immediately.
+		return ""
+	}
+	return ""
+}
+
 // siblingTranscriptPath resolves <brainDir>/<parentUUID>/.system_generated/logs/transcript.jsonl
 // strictly from a validated UUID sibling of transcriptPath (no path traversal possible).
 func siblingTranscriptPath(transcriptPath, parentUUID string) string {

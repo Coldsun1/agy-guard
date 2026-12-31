@@ -25,7 +25,7 @@ var (
 	sqlDeleteNoWhere  = regexp.MustCompile(`(?i)\bdelete\s+from\s+[a-z0-9_."` + "`" + `]+\s*(;|$)`)
 	inlineDangerRe    = regexp.MustCompile(`(?i)(shutil\.rmtree|os\.remove|os\.unlink|pathlib.*unlink|rmSync|unlinkSync|rmdirSync|fs\.rm\(|subprocess\.|os\.system|child_process|execSync|spawnSync|urllib|requests\.(post|put|delete)|fetch\(|http\.request|socket\.connect|\.ssh|auth\.json|hooks\.json|policy\.yaml)`)
 	inlineCritRe      = regexp.MustCompile(`(?i)(shutil\.rmtree\s*\(\s*['"](/|c:\\|c:/|~)|format-volume|clear-disk)`)
-	dotNetDangerRe    = regexp.MustCompile(`(?i)((system\.)?io\.(file|directory|fileinfo|directoryinfo)\b.*::(delete|move|write|replace|copy|create|openwrite|append)|net\.webclient|httpclient|downloadstring|downloadfile|diagnostics\.process.*::start|reflection\.assembly|frombase64string)`)
+	dotNetDangerRe    = regexp.MustCompile(`(?i)((system\.)?io\.(file|directory|fileinfo|directoryinfo)\b.*::(delete|move|write|replace|copy|create|openwrite|append)|net\.webclient|httpclient|downloadstring|downloadfile|diagnostics\.process.*::start|reflection\.assembly)`)
 )
 
 func matchDenyWritePath(norm string, pol *config.Policy) (string, bool) {

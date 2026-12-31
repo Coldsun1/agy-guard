@@ -537,3 +537,118 @@ func TestSessionGrantUnknownSSHReadOnlyMCPAndGrantsCLI(t *testing.T) {
 		}
 	}
 }
+
+func TestSessionGrantSharedAcrossParentAndSubagents(t *testing.T) {
+	base := isolateTempDir(t)
+	cls := &stubClassifier{verdict: classifier.Verdict{Verdict: "ask", Risk: "medium", Category: "review", Reason: "ask", Model: "stub"}}
+	fx := newTestFixture(t, cls)
+	defer fx.cleanup()
+
+	brainDir := filepath.Join(base, "brain")
+	parentID := "11111111-2222-3333-4444-555555555555"
+	subAID := "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+	subBID := "bbbbbbbb-cccc-dddd-eeee-ffffffffffff"
+	otherChatID := "99999999-8888-7777-6666-555555555555"
+
+	writeTranscript := func(id, firstLine string) string {
+		logs := filepath.Join(brainDir, id, ".system_generated", "logs")
+		if err := os.MkdirAll(logs, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		p := filepath.Join(logs, "transcript.jsonl")
+		if err := os.WriteFile(p, []byte(firstLine+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	parentT := writeTranscript(parentID, `{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>\nReview PRs and update shared scripts\n</USER_REQUEST>"}`)
+	subAT := writeTranscript(subAID, `{"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-30T00:00:00Z sender=`+parentID+` priority=MESSAGE_PRIORITY_HIGH content=Subagent A\n</SYSTEM_MESSAGE>"}`)
+	subBT := writeTranscript(subBID, `{"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-30T00:00:00Z sender=`+parentID+` priority=MESSAGE_PRIORITY_HIGH content=Subagent B\n</SYSTEM_MESSAGE>"}`)
+	otherT := writeTranscript(otherChatID, `{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>\nUnrelated chat\n</USER_REQUEST>"}`)
+
+	extDir := filepath.Join(base, "ext-shared-tree")
+	if err := os.MkdirAll(extDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. User approves an external write in Subagent A -> grant is minted on the parent tree root.
+	inSubA := protocol.HookInput{
+		ConversationID: subAID, TranscriptPath: subAT, WorkspacePaths: []string{fx.wsDir}, Cwd: fx.wsDir,
+		ToolCall: protocol.ToolCall{ID: "sa-1", Name: "write_file", Args: map[string]interface{}{"Path": filepath.Join(extDir, "a.py"), "Content": "1"}},
+	}
+	if r := fx.eng.EvaluatePreToolUse(context.Background(), inSubA); r.Output.Decision != protocol.DecisionForceAsk {
+		t.Fatalf("expected initial Subagent A external write to ask, got %s", r.Output.Decision)
+	}
+	fx.eng.ObservePostToolUse(inSubA)
+
+	// 2. Sibling Subagent B AND Parent immediately inherit the grant with 0 extra LLM calls!
+	beforeCalls := cls.calls
+	for _, tc := range []struct {
+		name string
+		id   string
+		tp   string
+		file string
+	}{
+		{"sibling Subagent B", subBID, subBT, "b.py"},
+		{"parent chat", parentID, parentT, "c.py"},
+	} {
+		rep := fx.eng.EvaluatePreToolUse(context.Background(), protocol.HookInput{
+			ConversationID: tc.id, TranscriptPath: tc.tp, WorkspacePaths: []string{fx.wsDir}, Cwd: fx.wsDir,
+			ToolCall: protocol.ToolCall{ID: "inh-" + tc.name, Name: "write_file", Args: map[string]interface{}{"Path": filepath.Join(extDir, tc.file), "Content": "2"}},
+		})
+		if rep.Output.Decision != protocol.DecisionAllow || rep.Stage != "stage3_session_grant" || cls.calls != beforeCalls {
+			t.Fatalf("%s should inherit Subagent A grant with 0 LLM calls, got dec=%s stage=%s calls=%d->%d", tc.name, rep.Output.Decision, rep.Stage, beforeCalls, cls.calls)
+		}
+	}
+
+	// 3. Separate top-level chat MUST stay completely isolated!
+	repOther := fx.eng.EvaluatePreToolUse(context.Background(), protocol.HookInput{
+		ConversationID: otherChatID, TranscriptPath: otherT, WorkspacePaths: []string{fx.wsDir}, Cwd: fx.wsDir,
+		ToolCall: protocol.ToolCall{ID: "oth-1", Name: "write_file", Args: map[string]interface{}{"Path": filepath.Join(extDir, "d.py"), "Content": "3"}},
+	})
+	if repOther.Output.Decision != protocol.DecisionForceAsk || repOther.Stage == "stage3_session_grant" {
+		t.Fatalf("separate chat must NOT inherit parent/subagent grants, got dec=%s stage=%s", repOther.Output.Decision, repOther.Stage)
+	}
+
+	// 4. Parent approves a non-destructive POST to api.example.org -> Subagent B fast-allows follow-up POST to same host,
+	//    while DELETE to api.example.org or POST to other.example.org still escalates!
+	inAPI := protocol.HookInput{
+		ConversationID: parentID, TranscriptPath: parentT, WorkspacePaths: []string{fx.wsDir}, Cwd: fx.wsDir,
+		ToolCall: protocol.ToolCall{ID: "api-1", Name: "run_command", Args: map[string]interface{}{"CommandLine": `Invoke-RestMethod -Uri "https://api.example.org/v1/query" -Method Post -Body '{"q":1}'`}},
+	}
+	if r := fx.eng.EvaluatePreToolUse(context.Background(), inAPI); r.Output.Decision != protocol.DecisionForceAsk {
+		t.Fatalf("expected initial API POST to ask, got %s", r.Output.Decision)
+	}
+	fx.eng.ObservePostToolUse(inAPI)
+
+	beforeAPI := cls.calls
+	repSubAPI := fx.eng.EvaluatePreToolUse(context.Background(), protocol.HookInput{
+		ConversationID: subBID, TranscriptPath: subBT, WorkspacePaths: []string{fx.wsDir}, Cwd: fx.wsDir,
+		ToolCall: protocol.ToolCall{ID: "api-2", Name: "run_command", Args: map[string]interface{}{"CommandLine": `Invoke-RestMethod -Uri "https://api.example.org/v1/items" -Method Post -Body '{"q":2}'`}},
+	})
+	if repSubAPI.Output.Decision != protocol.DecisionAllow || repSubAPI.Rule != "session_grant.http_host" || cls.calls != beforeAPI {
+		t.Fatalf("expected Subagent B to inherit http_host grant for api.example.org, got dec=%s rule=%s calls=%d->%d", repSubAPI.Output.Decision, repSubAPI.Rule, beforeAPI, cls.calls)
+	}
+
+	repDelAPI := fx.eng.EvaluatePreToolUse(context.Background(), protocol.HookInput{
+		ConversationID: subBID, TranscriptPath: subBT, WorkspacePaths: []string{fx.wsDir}, Cwd: fx.wsDir,
+		ToolCall: protocol.ToolCall{ID: "api-3", Name: "run_command", Args: map[string]interface{}{"CommandLine": `Invoke-RestMethod -Uri "https://api.example.org/v1/items/1" -Method Delete`}},
+	})
+	if repDelAPI.Output.Decision != protocol.DecisionForceAsk {
+		t.Fatalf("expected HTTP DELETE to escalate despite http_host grant, got %s", repDelAPI.Output.Decision)
+	}
+
+	// 5. If Parent reads .env, Subagent B inherits read_secrets taint and suspends outbound http_host grant!
+	fx.eng.EvaluatePreToolUse(context.Background(), protocol.HookInput{
+		ConversationID: parentID, TranscriptPath: parentT, WorkspacePaths: []string{fx.wsDir}, Cwd: fx.wsDir,
+		ToolCall: protocol.ToolCall{ID: "p-env", Name: "read_file", Args: map[string]interface{}{"Path": filepath.Join(fx.wsDir, ".env")}},
+	})
+	repTaintedSub := fx.eng.EvaluatePreToolUse(context.Background(), protocol.HookInput{
+		ConversationID: subBID, TranscriptPath: subBT, WorkspacePaths: []string{fx.wsDir}, Cwd: fx.wsDir,
+		ToolCall: protocol.ToolCall{ID: "api-4", Name: "run_command", Args: map[string]interface{}{"CommandLine": `Invoke-RestMethod -Uri "https://api.example.org/v1/items" -Method Post -Body '{"q":3}'`}},
+	})
+	if repTaintedSub.Output.Decision != protocol.DecisionForceAsk {
+		t.Fatalf("expected parent read_secrets taint to suspend subagent http_host grant, got %s (%s)", repTaintedSub.Output.Decision, repTaintedSub.Stage)
+	}
+}

@@ -57,6 +57,7 @@ func (e *Engine) EvaluatePreToolUse(ctx context.Context, in protocol.HookInput) 
 	pol := e.Watcher.Get()
 	kind := protocol.ClassifyTool(in.ToolCall.Name)
 	summary := summarizeToolCall(in.ToolCall, kind)
+	grantScopeID := e.State.ResolveGrantScope(in.ConversationID, in.TranscriptPath)
 	var parsed *ast.ParseResult
 	var r2 ruleEval
 	var postTaints []string
@@ -98,7 +99,7 @@ func (e *Engine) EvaluatePreToolUse(ctx context.Context, in protocol.HookInput) 
 			grantCandidate = buildGrantCandidate(in, kind, parsed, r2, rep.Stage, rep.Risk, postTaints, pol)
 		}
 
-		e.State.RecordPreDecision(in.ConversationID, in.ToolCall.ID, in.ToolCall.Name, summary, rep.Rule, rep.EngineDecision, effective, grantCandidate)
+		e.State.RecordPreDecision(in.ConversationID, grantScopeID, in.ToolCall.ID, in.ToolCall.Name, summary, rep.Rule, rep.EngineDecision, effective, grantCandidate)
 		e.Audit.Log(audit.Entry{
 			Event:          "pre_tool_use",
 			Mode:           string(modeOf(pol)),
@@ -141,11 +142,11 @@ func (e *Engine) EvaluatePreToolUse(ctx context.Context, in protocol.HookInput) 
 		return rep
 	}
 
-	// Update & fetch session taints (Stage 3).
-	taints := e.State.ActiveTaints(in.ConversationID)
+	// Update & fetch session taints (Stage 3; inherits parent read_secrets taint for subagents).
+	taints := e.State.ActiveTaintsForTree(in.ConversationID, grantScopeID)
 	rep.Taints = taints
 	e.State.ObserveTaint(in, kind, pol)
-	postTaints = e.State.ActiveTaints(in.ConversationID)
+	postTaints = e.State.ActiveTaintsForTree(in.ConversationID, grantScopeID)
 
 	// Stage 2: Fast Deterministic Policy Engine (<1-5ms).
 	r2 = evaluateStage2Rules(in, kind, parsed, pol, taints)
@@ -175,9 +176,10 @@ func (e *Engine) EvaluatePreToolUse(ctx context.Context, in protocol.HookInput) 
 		return rep
 	}
 
-	// Stage 3a: Session-Scoped Permission Grants (ONLY after Stage 0 and Stage 2 ambiguous).
+	// Stage 3a: Session-Scoped Permission Grants (shared across parent + subagent conversation tree;
+	// ONLY checked after Stage 0 and Stage 2 ambiguous).
 	if pol != nil && pol.SessionGrants.Enabled {
-		if matched, ok := e.State.MatchGrant(in.ConversationID, pol.SessionGrants, func(grants []SessionGrant) ([]int, bool) {
+		if matched, ok := e.State.MatchGrant(grantScopeID, pol.SessionGrants, func(grants []SessionGrant) ([]int, bool) {
 			return matchSessionGrants(in, kind, parsed, grants, postTaints, pol)
 		}); ok && matched != nil {
 			rep.EngineDecision = protocol.DecisionAllow
@@ -237,7 +239,7 @@ func (e *Engine) EvaluatePreToolUse(ctx context.Context, in protocol.HookInput) 
 		HostTier:       hostTierOf(pol, r2.hostContext),
 		PathZone:       r2.pathZone,
 		Taints:         taints,
-		SessionGrants:  e.State.ActiveGrantDescriptions(in.ConversationID, pol.SessionGrants),
+		SessionGrants:  e.State.ActiveGrantDescriptions(grantScopeID, pol.SessionGrants),
 		RuleHint:       r2.rule + ": " + r2.reason,
 		CommandPreview: extractCommandPreview(in.ToolCall, kind),
 		EditPreview:    extractEditPreview(in.ToolCall, kind),
