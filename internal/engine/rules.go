@@ -13,7 +13,9 @@ import (
 
 var (
 	pythonHereStringRe = regexp.MustCompile(`(?i)\b(?:python(?:3)?(?:\.exe)?|py(?:\.exe)?)\b[^\r\n]*?\s-c\s+@['"]`)
-	secretVarRefRe     = regexp.MustCompile(`(?i)\$(?:env:|[a-z0-9_]*(?:tok|token|secret|pass|passwd|password|apikey|api_key|cred|credential|auth|bearer)\b)`)
+	secretVarRefRe     = regexp.MustCompile(`(?i)\$(?:\{)?(?:env:[a-z0-9_]+|[a-z0-9_]*(?:tok|token|secret|pass|passwd|password|apikey|api_key|cred|credential|auth|bearer)\b)\}?`)
+	safeEnvTempRe      = regexp.MustCompile(`(?i)^\$\{?env:(?:temp|tmp)\}?$`)
+	safeReadOnlyDotNet = regexp.MustCompile(`(?i)^\[?(?:system\.)?(?:math|regex|text\.regularexpressions\.regex|io\.path|datetime|timespan|guid|text\.encoding)\]?::`)
 )
 
 type ruleEval struct {
@@ -44,17 +46,27 @@ var alwaysSafeReadBins = map[string]bool{
 	"lsof": true, "journalctl": true, "dmesg": true, "id": true, "groups": true,
 	"true": true, "false": true, "test": true, "[": true, "basename": true, "dirname": true,
 	"realpath": true, "readlink": true, "sha256sum": true, "md5sum": true, "get-filehash": true,
-	"set-location": true, "cd": true, "pushd": true, "popd": true, "sleep": true,
+	"set-location": true, "cd": true, "pushd": true, "popd": true, "push-location": true, "pop-location": true, "sleep": true,
 	"get-item": true, "get-itemproperty": true, "convertfrom-json": true, "convertto-json": true,
 	"foreach-object": true,
+	"get-ciminstance": true, "get-wmiobject": true, "get-netipaddress": true, "get-nettcpconnection": true,
+	"resolve-dnsname": true, "test-netconnection": true, "get-volume": true, "get-disk": true,
+	"get-psdrive": true, "get-computerinfo": true, "get-acl": true, "format-hex": true,
+	"write-warning": true, "write-verbose": true, "write-information": true, "out-default": true,
 }
 
 var safeGitSubcmds = map[string]bool{
-	"status": true, "diff": true, "log": true, "show": true, "rev-parse": true,
+	"status": true, "diff": true, "diff-tree": true, "log": true, "show": true, "show-ref": true,
+	"rev-parse": true, "rev-list": true, "for-each-ref": true, "symbolic-ref": true, "name-rev": true,
 	"ls-files": true, "ls-tree": true, "remote": true, "fetch": true, "describe": true,
 	"shortlog": true, "blame": true, "grep": true, "config": true, "add": true,
-	"commit": true, "switch": true, "stash": true, "merge-base": true, "cat-file": true,
+	"commit": true, "cherry": true, "cherry-pick": true, "switch": true, "stash": true,
+	"merge-base": true, "cat-file": true, "count-objects": true,
 	"check-ignore": true, "worktree": true, "submodule": true, "tag": true,
+}
+
+var builtinSafeDevTools = map[string]bool{
+	"tsc": true, "tsx": true, "eslint": true, "vitest": true, "jest": true, "prettier": true, "biome": true,
 }
 
 var safeDockerReadSubcmds = map[string]bool{
@@ -187,6 +199,14 @@ func evalShellTool(in protocol.HookInput, parsed *ast.ParseResult, pol *config.P
 		if len(parsed.DotNetCalls) > 0 {
 			if ev, ok := evalDotNetFileWrite(parsed, in, pol); ok {
 				return ev
+			}
+			if allReadOnlyDotNetCalls(parsed.DotNetCalls) {
+				return ruleEval{
+					outcome:     "allow",
+					rule:        "rules.dotnet_readonly_expression",
+					risk:        "low",
+					hostContext: "local",
+				}
 			}
 			return ruleEval{
 				outcome:     "ambiguous",
@@ -613,6 +633,19 @@ func evalLocalAtom(atom ast.Atom, in protocol.HookInput, effectiveCwd string, po
 		return evalLocalFSMutation(atom, in, effectiveCwd, pol)
 	}
 
+	// Tailscale read-only network diagnostics.
+	if atom.Binary == "tailscale" && len(atom.Args) > 0 {
+		switch strings.ToLower(atom.Args[0]) {
+		case "status", "ping", "ip", "version", "netcheck", "whois":
+			return ruleEval{outcome: "allow", rule: "rules.tailscale_readonly", risk: "low", hostContext: "local"}
+		}
+	}
+
+	// Built-in local dev/typecheck/test runners (tsc, vitest, jest, eslint, etc.).
+	if builtinSafeDevTools[atom.Binary] {
+		return ruleEval{outcome: "allow", rule: "rules.builtin_safe_dev_tool", risk: "low", hostContext: "local"}
+	}
+
 	// Configured safe dev/build commands in policy.yaml (go, python, pytest, npm, pnpm, cmake, ninja, ctest, memo, gh, lake, lean, etc.).
 	if pol != nil {
 		for _, sc := range pol.SafeCommands {
@@ -672,11 +705,12 @@ func evalLocalHTTPAtom(atom ast.Atom, in protocol.HookInput, effectiveCwd string
 
 // isSafeReadOnlyHTTP returns true ONLY for unauthenticated read-only HTTP GET/HEAD calls
 // (equivalent in risk to Antigravity's built-in read_url_content / search_web):
-// no POST/PUT/PATCH/DELETE, no body/upload, no auth/custom headers/cookies, no $env:/secret vars,
-// and any downloaded file target must resolve inside a trusted writable zone.
+// no POST/PUT/PATCH/DELETE, no body/upload, no auth/custom headers/cookies, no secret/$env vars
+// (except $env:TEMP / $env:TMP for temp download targets), and any downloaded file target must
+// resolve inside a trusted writable zone.
 func isSafeReadOnlyHTTP(atom ast.Atom, in protocol.HookInput, effectiveCwd string, pol *config.Policy) bool {
 	rawCmd := in.ToolCall.CommandLine()
-	if secretVarRefRe.MatchString(rawCmd) {
+	if hasSensitiveVarRef(rawCmd) {
 		return false
 	}
 	joinedLow := strings.ToLower(strings.Join(atom.Args, " "))
@@ -911,11 +945,37 @@ func splitFlagValue(flag, sep string) (string, string, bool) {
 
 func isTrustedDownloadTarget(target, cwd string, ws []string, pol *config.Policy) bool {
 	t := strings.TrimSpace(target)
-	if t == "" || strings.ContainsAny(t, "$`") {
+	if t == "" {
+		return false
+	}
+	t = expandPSPathVars(t)
+	if strings.ContainsAny(t, "$`") {
 		return false
 	}
 	z, _ := pathzone.Classify(t, cwd, ws, pol)
 	return isStage2WritableZone(z, pol)
+}
+
+func hasSensitiveVarRef(raw string) bool {
+	for _, m := range secretVarRefRe.FindAllString(raw, -1) {
+		if safeEnvTempRe.MatchString(m) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func allReadOnlyDotNetCalls(calls []string) bool {
+	if len(calls) == 0 {
+		return false
+	}
+	for _, c := range calls {
+		if !safeReadOnlyDotNet.MatchString(strings.TrimSpace(c)) {
+			return false
+		}
+	}
+	return true
 }
 
 func evalGitLocal(atom ast.Atom, effectiveCwd string, pol *config.Policy, hasSecretTaint bool) ruleEval {
@@ -1112,13 +1172,16 @@ func checkInlinePythonLint(atom ast.Atom) (ruleEval, bool) {
 		}
 		return ruleEval{}, false
 	}
-	if nonEmpty > 5 || (len(code) > 400 && (strings.Contains(code, "\n") || strings.Count(code, ";") >= 4)) {
+	if nonEmpty > 5 ||
+		(len(code) > 400 && strings.Contains(code, "\n")) ||
+		(len(code) > 800 && strings.Count(code, ";") >= 4) ||
+		(len(code) > 400 && strings.Count(code, ";") >= 4 && strings.ContainsAny(code, `"'`)) {
 		return ruleEval{
 			outcome:     "deny",
 			rule:        "lint.inline_python_multiline",
 			risk:        "low",
 			hostContext: "local",
-			reason:      fmt.Sprintf("Blocked long/multi-line inline `python -c` (%d lines, %d chars) because Windows PowerShell 5.1 mangles quotes. Write a .py file and run `python <file.py>` instead.", nonEmpty, len(code)),
+			reason:      fmt.Sprintf("Blocked long/multi-line inline `python -c` (%d lines, %d chars) because Windows PowerShell 5.1 mangles quotes. Write a .py file and run `python <file.py>` (or pipe `@'...'@ | python -`) instead.", nonEmpty, len(code)),
 		}, true
 	}
 	return ruleEval{}, false

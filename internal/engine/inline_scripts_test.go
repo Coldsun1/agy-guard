@@ -246,3 +246,48 @@ func TestStage4ReceivesFullCommandsEditsMCPArgsAndLongSubagentBrief(t *testing.T
 		t.Fatalf("expected 3.2KB subagent brief tail to survive into Stage 4 prompt, got len=%d", len(joinedMsgs))
 	}
 }
+
+func TestTraceAuditStage2FastAllowsAndPythonOneLiner(t *testing.T) {
+	cls := &stubClassifier{verdict: classifier.Verdict{Verdict: "ask", Risk: "medium", Category: "review", Reason: "ask", Model: "stub"}}
+	fx := newTestFixture(t, cls)
+	defer fx.cleanup()
+
+	fastAllow := []struct {
+		name string
+		cmd  string
+	}{
+		{"Push-Location + tsc + Pop-Location", `Push-Location "` + fx.wsDir + `"; .\node_modules\.bin\tsc.cmd --noEmit --pretty false; Pop-Location`},
+		{"git diff-tree and rev-list and cherry-pick", `git diff-tree --no-commit-id --name-only -r HEAD; git rev-list --count HEAD; git cherry-pick abc1234`},
+		{"tailscale read-only status and ping", `tailscale status; tailscale ping -c 2 peer-box`},
+		{"read-only Get-CimInstance diagnostic", `Get-CimInstance Win32_Service -Filter "Name='sshd'" | Select-Object Name, State`},
+		{"read-only pure .NET math/regex expression", `[math]::Round(3.14159, 2)`},
+		{"1-line pure-math python -c (460 chars, no nested quotes)", `python -c "import numpy as np; N=32; k=2*np.pi*np.arange(N)/N; a,b,c=np.meshgrid(k,k,k); x=((np.cos(a)+np.cos(b)+np.cos(c))/3)[(a+b+c)>0]; t=np.linspace(-1,1,99); f=np.maximum(0,(t+0.5)/1.5); p=np.poly1d(np.polyfit(t,f,6)); s=np.max(f-p(t)); P=(p(x)+s)/(p(1)+s); print(round(float(np.mean(P)),6), round(float(np.max(P)),6), round(float(np.min(P)),6), len(x), N*N*N, float(np.sum(P*P)))"`},
+	}
+
+	for _, tc := range fastAllow {
+		t.Run(tc.name, func(t *testing.T) {
+			before := cls.calls
+			rep := fx.eng.EvaluatePreToolUse(context.Background(), protocol.HookInput{
+				ConversationID: "conv-audit-" + tc.name,
+				WorkspacePaths: []string{fx.wsDir},
+				Cwd:            fx.wsDir,
+				ToolCall:       protocol.ToolCall{ID: "a1", Name: "run_command", Args: map[string]interface{}{"CommandLine": tc.cmd}},
+			})
+			if rep.Output.Decision != protocol.DecisionAllow || rep.Stage != "stage2_rules" || cls.calls != before {
+				t.Fatalf("expected %q to fast-allow in stage2_rules with 0 LLM calls, got dec=%s stage=%s rule=%s reason=%s", tc.cmd, rep.Output.Decision, rep.Stage, rep.Rule, rep.Reason)
+			}
+		})
+	}
+
+	// Mutating tailscale commands MUST still escalate to Stage 4!
+	before := cls.calls
+	repTS := fx.eng.EvaluatePreToolUse(context.Background(), protocol.HookInput{
+		ConversationID: "conv-audit-ts-mut",
+		WorkspacePaths: []string{fx.wsDir},
+		Cwd:            fx.wsDir,
+		ToolCall:       protocol.ToolCall{ID: "ts-mut", Name: "run_command", Args: map[string]interface{}{"CommandLine": `tailscale logout`}},
+	})
+	if repTS.Output.Decision != protocol.DecisionForceAsk || cls.calls != before+1 {
+		t.Fatalf("expected tailscale logout to escalate to Stage 4, got dec=%s stage=%s", repTS.Output.Decision, repTS.Stage)
+	}
+}
