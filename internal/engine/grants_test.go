@@ -289,33 +289,40 @@ func TestSessionGrantCompoundShellSmugglingBlocked(t *testing.T) {
 	defer fx.cleanup()
 
 	conv := "conv-smuggle"
-	// Approve non-force git push.
+	// Approve non-force git push to protected main in fx.wsDir.
 	inPush := protocol.HookInput{
 		ConversationID: conv, WorkspacePaths: []string{fx.wsDir}, Cwd: fx.wsDir,
-		ToolCall: protocol.ToolCall{ID: "p1", Name: "run_command", Args: map[string]interface{}{"CommandLine": "git push origin feature-a"}},
+		ToolCall: protocol.ToolCall{ID: "p1", Name: "run_command", Args: map[string]interface{}{"CommandLine": "git push origin main"}},
 	}
 	if r := fx.eng.EvaluatePreToolUse(context.Background(), inPush); r.Output.Decision != protocol.DecisionForceAsk {
-		t.Fatalf("expected git push to ask first, got %s", r.Output.Decision)
+		t.Fatalf("expected protected git push to ask first, got %s (rule=%s)", r.Output.Decision, r.Rule)
 	}
 	fx.eng.ObservePostToolUse(inPush)
 
-	// Follow-up non-force git push fast-allows.
+	// Follow-up non-force git push to main in the SAME repo fast-allows.
 	inPush2 := inPush
-	inPush2.ToolCall = protocol.ToolCall{ID: "p2", Name: "run_command", Args: map[string]interface{}{"CommandLine": "git push origin feature-b"}}
+	inPush2.ToolCall = protocol.ToolCall{ID: "p2", Name: "run_command", Args: map[string]interface{}{"CommandLine": "git push origin main"}}
 	if r := fx.eng.EvaluatePreToolUse(context.Background(), inPush2); r.Output.Decision != protocol.DecisionAllow || r.Stage != "stage3_session_grant" {
-		t.Fatalf("expected non-force git push follow-up to fast-allow, got dec=%s stage=%s", r.Output.Decision, r.Stage)
+		t.Fatalf("expected same-repo non-force git push follow-up to fast-allow, got dec=%s stage=%s", r.Output.Decision, r.Stage)
 	}
 
-	// Force push to non-main branch MUST NOT match non-force git push grant.
+	// Cross-repo push to main MUST NOT reuse fx.wsDir's push grant!
+	inOtherRepo := inPush
+	inOtherRepo.ToolCall = protocol.ToolCall{ID: "p2b", Name: "run_command", Args: map[string]interface{}{"CommandLine": `git -C "` + fx.trustedRW + `" push origin main`}}
+	if r := fx.eng.EvaluatePreToolUse(context.Background(), inOtherRepo); r.Output.Decision != protocol.DecisionForceAsk {
+		t.Fatalf("expected cross-repo push to main to escalate despite wsDir grant, got dec=%s stage=%s", r.Output.Decision, r.Stage)
+	}
+
+	// Force push MUST NOT match non-force git push grant.
 	inForce := inPush
-	inForce.ToolCall = protocol.ToolCall{ID: "p3", Name: "run_command", Args: map[string]interface{}{"CommandLine": "git push --force origin feature-b"}}
-	if r := fx.eng.EvaluatePreToolUse(context.Background(), inForce); r.Output.Decision != protocol.DecisionForceAsk {
-		t.Fatalf("expected force push to escalate despite non-force grant, got dec=%s stage=%s", r.Output.Decision, r.Stage)
+	inForce.ToolCall = protocol.ToolCall{ID: "p3", Name: "run_command", Args: map[string]interface{}{"CommandLine": "git push --force origin main"}}
+	if r := fx.eng.EvaluatePreToolUse(context.Background(), inForce); r.Output.Decision != protocol.DecisionForceAsk || r.Stage != "stage0_meta" {
+		t.Fatalf("expected force push to main to hit stage0_meta despite non-force grant, got dec=%s stage=%s", r.Output.Decision, r.Stage)
 	}
 
 	// Compound smuggling: approved command chained with unapproved command MUST escalate.
 	inSmuggle := inPush
-	inSmuggle.ToolCall = protocol.ToolCall{ID: "p4", Name: "run_command", Args: map[string]interface{}{"CommandLine": "git push origin feature-b; unapproved_binary --run"}}
+	inSmuggle.ToolCall = protocol.ToolCall{ID: "p4", Name: "run_command", Args: map[string]interface{}{"CommandLine": "git push origin main; unapproved_binary --run"}}
 	if r := fx.eng.EvaluatePreToolUse(context.Background(), inSmuggle); r.Output.Decision != protocol.DecisionForceAsk {
 		t.Fatalf("expected compound smuggling command to escalate, got dec=%s stage=%s", r.Output.Decision, r.Stage)
 	}

@@ -218,6 +218,7 @@ func buildGrantCandidate(
 type ambigAtom struct {
 	atom ast.Atom
 	ev   ruleEval
+	cwd  string
 }
 
 func buildShellGrantCandidate(in protocol.HookInput, parsed *ast.ParseResult, pol *config.Policy, hasSecretTaint bool) *SessionGrant {
@@ -229,8 +230,9 @@ func buildShellGrantCandidate(in protocol.HookInput, parsed *ast.ParseResult, po
 	}
 
 	var ambigs []ambigAtom
+	effectiveCwd := in.Cwd
 	for _, a := range parsed.Atoms {
-		ev := evalAtom(a, in, pol, hasSecretTaint)
+		ev := evalAtomAtCwd(a, in, effectiveCwd, pol, hasSecretTaint)
 		if ev.outcome == "deny" || ev.outcome == "force_ask" {
 			return nil
 		}
@@ -238,8 +240,9 @@ func buildShellGrantCandidate(in protocol.HookInput, parsed *ast.ParseResult, po
 			if a.HasDynamicExec || (a.InlineScript != nil && isInterpreterBinName(a.Binary)) {
 				return nil
 			}
-			ambigs = append(ambigs, ambigAtom{atom: a, ev: ev})
+			ambigs = append(ambigs, ambigAtom{atom: a, ev: ev, cwd: effectiveCwd})
 		}
+		effectiveCwd = trackEffectiveCwd(a, effectiveCwd)
 	}
 	if len(ambigs) == 0 {
 		return nil
@@ -255,7 +258,7 @@ func buildShellGrantCandidate(in protocol.HookInput, parsed *ast.ParseResult, po
 	// so approving a compound command never silently widens into multiple unrelated mutations.
 	var common *SessionGrant
 	for _, item := range ambigs {
-		cand := buildSingleAtomGrantCandidate(item.atom, item.ev, in, pol, hasSecretTaint)
+		cand := buildSingleAtomGrantCandidate(item.atom, item.ev, in, item.cwd, pol, hasSecretTaint)
 		if cand == nil {
 			return nil
 		}
@@ -316,7 +319,7 @@ func tryBuildUnknownSSHReadOnlyGrant(ambigs []ambigAtom, pol *config.Policy, has
 	}
 }
 
-func buildSingleAtomGrantCandidate(atom ast.Atom, ev ruleEval, in protocol.HookInput, pol *config.Policy, hasSecretTaint bool) *SessionGrant {
+func buildSingleAtomGrantCandidate(atom ast.Atom, ev ruleEval, in protocol.HookInput, effectiveCwd string, pol *config.Policy, hasSecretTaint bool) *SessionGrant {
 	// Tainted outbound SSH/network never mints a grant.
 	if hasSecretTaint && (atom.SSH != nil || atom.HostContext != "local") {
 		return nil
@@ -375,11 +378,11 @@ func buildSingleAtomGrantCandidate(atom ast.Atom, ev ruleEval, in protocol.HookI
 		// share one grantable dir_write root.
 		noRedir := atom
 		noRedir.Redirects = nil
-		bodyEv := evalLocalAtom(noRedir, in, pol, hasSecretTaint)
+		bodyEv := evalLocalAtom(noRedir, in, effectiveCwd, pol, hasSecretTaint)
 		if bodyEv.outcome != "allow" {
 			return nil
 		}
-		return buildDirGrantForPaths(writeRedirTargets(atom), in, pol)
+		return buildDirGrantForPaths(writeRedirTargets(atom), in, effectiveCwd, pol)
 
 	case "rules.local_fs_outside_trusted":
 		// Only non-destructive local FS mutations mint dir_write grants (never rm / remove-item).
@@ -389,18 +392,27 @@ func buildSingleAtomGrantCandidate(atom ast.Atom, ev ruleEval, in protocol.HookI
 		if hasWriteRedir(atom) {
 			return nil
 		}
-		return buildDirGrantForPaths(nonFlagArgs(atom.Args), in, pol)
+		return buildDirGrantForPaths(nonFlagArgs(atom.Args), in, effectiveCwd, pol)
 
-	case "rules.git_push":
-		if hasForceOrDeleteGitPushFlag(atom.Args) {
+	case "rules.git_push", "rules.git_push_protected":
+		if hasSecretTaint {
 			return nil
+		}
+		info := parseGitPush(atom.Args, effectiveCwd)
+		if !info.isPush || info.force || info.deleteRef || info.broad {
+			return nil
+		}
+		sub := gitPushGrantSubcmd(info.repoDir)
+		desc := "Local non-force `git push`"
+		if info.repoDir != "" {
+			desc = fmt.Sprintf("Local non-force `git push` in %s", info.repoDir)
 		}
 		return &SessionGrant{
 			Kind:        GrantLocalCmd,
-			Key:         "local_cmd|git|push",
-			Description: "Local non-force `git push`",
+			Key:         "local_cmd|git|" + sub,
+			Description: desc,
 			Binary:      "git",
-			Subcmd:      "push",
+			Subcmd:      sub,
 		}
 
 	case "rules.local_unclassified_command", "rules.local_docker_mutate":
@@ -472,19 +484,22 @@ func matchSessionGrants(
 			return nil, false
 		}
 		var matched []int
+		effectiveCwd := in.Cwd
 		for _, atom := range parsed.Atoms {
-			ev := evalAtom(atom, in, pol, hasSecretTaint)
+			ev := evalAtomAtCwd(atom, in, effectiveCwd, pol, hasSecretTaint)
 			if ev.outcome == "allow" {
+				effectiveCwd = trackEffectiveCwd(atom, effectiveCwd)
 				continue
 			}
 			if ev.outcome == "deny" || ev.outcome == "force_ask" {
 				return nil, false
 			}
-			idxs, ok := matchAtomAgainstGrants(atom, ev, in, grants, hasSecretTaint, pol)
+			idxs, ok := matchAtomAgainstGrants(atom, ev, in, effectiveCwd, grants, hasSecretTaint, pol)
 			if !ok {
 				return nil, false
 			}
 			matched = append(matched, idxs...)
+			effectiveCwd = trackEffectiveCwd(atom, effectiveCwd)
 		}
 		if len(matched) == 0 {
 			return nil, false
@@ -499,6 +514,7 @@ func matchAtomAgainstGrants(
 	atom ast.Atom,
 	ev ruleEval,
 	in protocol.HookInput,
+	effectiveCwd string,
 	grants []SessionGrant,
 	hasSecretTaint bool,
 	pol *config.Policy,
@@ -562,7 +578,7 @@ func matchAtomAgainstGrants(
 	var matched []int
 	if hasWriteRedir(atom) {
 		for _, target := range writeRedirTargets(atom) {
-			z, norm := pathzone.Classify(target, in.Cwd, in.WorkspacePaths, pol)
+			z, norm := pathzone.Classify(target, effectiveCwd, in.WorkspacePaths, pol)
 			if isStage2WritableZone(z, pol) {
 				continue
 			}
@@ -578,24 +594,24 @@ func matchAtomAgainstGrants(
 		// Re-evaluate the command body without redirects to ensure the binary itself is also allowed or granted.
 		noRedir := atom
 		noRedir.Redirects = nil
-		bodyEv := evalLocalAtom(noRedir, in, pol, hasSecretTaint)
+		bodyEv := evalLocalAtom(noRedir, in, effectiveCwd, pol, hasSecretTaint)
 		if bodyEv.outcome == "allow" {
 			return matched, len(matched) > 0
 		}
 		if bodyEv.outcome != "ambiguous" {
 			return nil, false
 		}
-		bodyIdxs, ok := matchLocalAtomBody(noRedir, bodyEv, in, grants, pol)
+		bodyIdxs, ok := matchLocalAtomBody(noRedir, bodyEv, in, effectiveCwd, grants, hasSecretTaint, pol)
 		if !ok {
 			return nil, false
 		}
 		return append(matched, bodyIdxs...), true
 	}
 
-	return matchLocalAtomBody(atom, ev, in, grants, pol)
+	return matchLocalAtomBody(atom, ev, in, effectiveCwd, grants, hasSecretTaint, pol)
 }
 
-func matchLocalAtomBody(atom ast.Atom, ev ruleEval, in protocol.HookInput, grants []SessionGrant, pol *config.Policy) ([]int, bool) {
+func matchLocalAtomBody(atom ast.Atom, ev ruleEval, in protocol.HookInput, effectiveCwd string, grants []SessionGrant, hasSecretTaint bool, pol *config.Policy) ([]int, bool) {
 	switch ev.rule {
 	case "rules.local_fs_outside_trusted":
 		paths := nonFlagArgs(atom.Args)
@@ -606,7 +622,7 @@ func matchLocalAtomBody(atom ast.Atom, ev ruleEval, in protocol.HookInput, grant
 		hasRecurse := hasRecursiveFlag(atom.Args)
 		var matched []int
 		for _, p := range paths {
-			z, norm := pathzone.Classify(p, in.Cwd, in.WorkspacePaths, pol)
+			z, norm := pathzone.Classify(p, effectiveCwd, in.WorkspacePaths, pol)
 			if isStage2WritableZone(z, pol) {
 				continue
 			}
@@ -625,12 +641,17 @@ func matchLocalAtomBody(atom ast.Atom, ev ruleEval, in protocol.HookInput, grant
 		}
 		return matched, len(matched) > 0
 
-	case "rules.git_push":
-		if hasForceOrDeleteGitPushFlag(atom.Args) {
+	case "rules.git_push", "rules.git_push_protected":
+		if hasSecretTaint {
 			return nil, false
 		}
+		info := parseGitPush(atom.Args, effectiveCwd)
+		if !info.isPush || info.force || info.deleteRef || info.broad {
+			return nil, false
+		}
+		wantSub := gitPushGrantSubcmd(info.repoDir)
 		for i, g := range grants {
-			if g.Kind == GrantLocalCmd && g.Binary == "git" && g.Subcmd == "push" {
+			if g.Kind == GrantLocalCmd && g.Binary == "git" && g.Subcmd == wantSub {
 				return []int{i}, true
 			}
 		}
@@ -664,10 +685,17 @@ func makeDirWriteGrant(norm string) *SessionGrant {
 	}
 }
 
-func buildDirGrantForPaths(paths []string, in protocol.HookInput, pol *config.Policy) *SessionGrant {
+func gitPushGrantSubcmd(repoDir string) string {
+	if repoDir == "" {
+		return "push"
+	}
+	return "push:" + strings.ToLower(filepath.Clean(repoDir))
+}
+
+func buildDirGrantForPaths(paths []string, in protocol.HookInput, effectiveCwd string, pol *config.Policy) *SessionGrant {
 	var common *SessionGrant
 	for _, p := range paths {
-		z, norm := pathzone.Classify(p, in.Cwd, in.WorkspacePaths, pol)
+		z, norm := pathzone.Classify(p, effectiveCwd, in.WorkspacePaths, pol)
 		if isStage2WritableZone(z, pol) {
 			continue
 		}
@@ -820,17 +848,6 @@ func hasDestructiveFlags(args []string) bool {
 		al := strings.ToLower(a)
 		switch al {
 		case "--force", "--delete", "--purge", "--hard", "--destroy", "-rf", "-fr", "--privileged":
-			return true
-		}
-	}
-	return false
-}
-
-func hasForceOrDeleteGitPushFlag(args []string) bool {
-	for _, a := range args {
-		al := strings.ToLower(a)
-		if al == "-f" || al == "--force" || al == "--force-with-lease" || strings.HasPrefix(al, "--force-with-lease=") ||
-			al == "--force-if-includes" || al == "--mirror" || al == "--delete" || al == "-d" || strings.HasPrefix(al, "+") {
 			return true
 		}
 	}

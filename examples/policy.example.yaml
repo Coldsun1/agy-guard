@@ -51,6 +51,19 @@ deny_write_paths:
   - path: ~/my-cli-managed-store/data
     reason: "Never edit this directory directly; use its CLI tool instead."
 
+# Git branches protected from force-push/deletion (Stage 0) and unrequested pushes (Stage 4)
+# Supports exact names and glob patterns such as "release/*"
+protected_branches:
+  - main
+  - master
+  - prod
+  - production
+  - staging
+
+# Optional solo repositories where non-force pushes to protected branches (e.g. main) auto-allow
+# Force-pushes and secret-tainted sessions still escalate even for listed repositories
+git_auto_push_main: []
+
 # Local dev binaries allowed automatically in Stage 2 (high-impact subcommands like npm publish / gh repo delete still escalate)
 safe_commands:
   - rg

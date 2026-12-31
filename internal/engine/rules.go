@@ -2,6 +2,7 @@ package engine
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 
 	"agy-guard/internal/ast"
@@ -9,6 +10,8 @@ import (
 	"agy-guard/internal/pathzone"
 	"agy-guard/internal/protocol"
 )
+
+var pythonHereStringRe = regexp.MustCompile(`(?i)\b(?:python(?:3)?(?:\.exe)?|py(?:\.exe)?)\b[^\r\n]*?\s-c\s+@['"]`)
 
 type ruleEval struct {
 	outcome     string // allow | ambiguous | force_ask | deny
@@ -159,6 +162,15 @@ func evalFileTool(in protocol.HookInput, kind protocol.ToolKind, pol *config.Pol
 }
 
 func evalShellTool(in protocol.HookInput, parsed *ast.ParseResult, pol *config.Policy, hasSecretTaint bool) ruleEval {
+	if parsed != nil && pythonHereStringRe.MatchString(parsed.Raw) {
+		return ruleEval{
+			outcome:     "deny",
+			rule:        "lint.inline_python_herestring",
+			risk:        "low",
+			hostContext: "local",
+			reason:      "Blocked PowerShell here-string passed to `python -c` (breaks Windows PowerShell 5.1 quoting). Write a .py file and run `python <file.py>` instead.",
+		}
+	}
 	if parsed == nil || parsed.ParseError != "" {
 		errMsg := "command AST parse failed"
 		if parsed != nil && parsed.ParseError != "" {
@@ -181,13 +193,17 @@ func evalShellTool(in protocol.HookInput, parsed *ast.ParseResult, pol *config.P
 
 	worst := ruleEval{outcome: "allow", rule: "rules.shell_all_atoms_safe", risk: "low", hostContext: "local"}
 
-	for _, atom := range parsed.Atoms {
-		ev := evalAtom(atom, in, pol, hasSecretTaint)
-		if severity(ev.outcome) > severity(worst.outcome) {
+	effectiveCwd := in.Cwd
+	for i, atom := range parsed.Atoms {
+		ev := evalAtomAtCwd(atom, in, effectiveCwd, pol, hasSecretTaint)
+		if i == 0 && len(parsed.Atoms) == 1 {
+			worst = ev
+		} else if severity(ev.outcome) > severity(worst.outcome) {
 			worst = ev
 		} else if ev.hostContext != "" && ev.hostContext != "local" && worst.hostContext == "local" {
 			worst.hostContext = ev.hostContext
 		}
+		effectiveCwd = trackEffectiveCwd(atom, effectiveCwd)
 	}
 
 	// Subshells with non-trivial commands escalate if anything wasn't clearly safe.
@@ -201,6 +217,10 @@ func evalShellTool(in protocol.HookInput, parsed *ast.ParseResult, pol *config.P
 }
 
 func evalAtom(atom ast.Atom, in protocol.HookInput, pol *config.Policy, hasSecretTaint bool) ruleEval {
+	return evalAtomAtCwd(atom, in, in.Cwd, pol, hasSecretTaint)
+}
+
+func evalAtomAtCwd(atom ast.Atom, in protocol.HookInput, effectiveCwd string, pol *config.Policy, hasSecretTaint bool) ruleEval {
 	if atom.HasDynamicExec {
 		return ruleEval{
 			outcome:     "ambiguous",
@@ -211,8 +231,12 @@ func evalAtom(atom ast.Atom, in protocol.HookInput, pol *config.Policy, hasSecre
 		}
 	}
 
-	// Inline scripts (python -c, node -e, etc.): inspect code for destructive/network/exfil primitives.
+	// Inline scripts (python -c, node -e, etc.): block fragile multi-line/long inline Python first,
+	// then inspect remaining inline code for destructive/network/exfil primitives.
 	if atom.InlineScript != nil && isInterpreterBinName(atom.Binary) {
+		if lintEv, blocked := checkInlinePythonLint(atom); blocked {
+			return lintEv
+		}
 		if inlineDangerRe.MatchString(atom.InlineScript.Code) {
 			return ruleEval{
 				outcome:     "ambiguous",
@@ -236,7 +260,7 @@ func evalAtom(atom ast.Atom, in protocol.HookInput, pol *config.Policy, hasSecre
 	}
 
 	// Local command evaluation.
-	return evalLocalAtom(atom, in, pol, hasSecretTaint)
+	return evalLocalAtom(atom, in, effectiveCwd, pol, hasSecretTaint)
 }
 
 func evalSSHOuterAtom(atom ast.Atom, in protocol.HookInput, pol *config.Policy, hasSecretTaint bool) ruleEval {
@@ -450,11 +474,11 @@ func isRiskyRemoteOp(atom ast.Atom) bool {
 	return false
 }
 
-func evalLocalAtom(atom ast.Atom, in protocol.HookInput, pol *config.Policy, hasSecretTaint bool) ruleEval {
+func evalLocalAtom(atom ast.Atom, in protocol.HookInput, effectiveCwd string, pol *config.Policy, hasSecretTaint bool) ruleEval {
 	// Check local write redirects first.
 	for _, r := range atom.Redirects {
 		if r.Write && r.Target != "" && !strings.EqualFold(r.Target, "nul") && r.Target != "/dev/null" {
-			z, norm := pathzone.Classify(r.Target, in.Cwd, in.WorkspacePaths, pol)
+			z, norm := pathzone.Classify(r.Target, effectiveCwd, in.WorkspacePaths, pol)
 			if z != pathzone.ZoneWorkspace && z != pathzone.ZoneTemp && z != pathzone.ZoneTrustedRW && z != pathzone.ZoneOtherGitRepo {
 				return ruleEval{
 					outcome:  "ambiguous",
@@ -488,9 +512,9 @@ func evalLocalAtom(atom ast.Atom, in protocol.HookInput, pol *config.Policy, has
 		return ruleEval{outcome: "allow", rule: "rules.local_readonly", risk: "low", hostContext: "local"}
 	}
 
-	// Git nuanced handling.
+	// Git nuanced handling (branch-aware and repo-aware for git push).
 	if atom.Binary == "git" {
-		return evalGitLocal(atom)
+		return evalGitLocal(atom, effectiveCwd, pol, hasSecretTaint)
 	}
 
 	// Docker local.
@@ -529,7 +553,7 @@ func evalLocalAtom(atom ast.Atom, in protocol.HookInput, pol *config.Policy, has
 	switch atom.Binary {
 	case "mkdir", "new-item", "touch", "cp", "copy-item", "mv", "move-item", "rename-item",
 		"set-content", "add-content", "out-file", "rm", "remove-item":
-		return evalLocalFSMutation(atom, in, pol)
+		return evalLocalFSMutation(atom, in, effectiveCwd, pol)
 	}
 
 	// Configured safe dev/build commands in policy.yaml (go, python, pytest, npm, pnpm, cmake, ninja, ctest, memo, gh, lake, lean, etc.).
@@ -559,7 +583,7 @@ func evalLocalAtom(atom ast.Atom, in protocol.HookInput, pol *config.Policy, has
 	}
 }
 
-func evalGitLocal(atom ast.Atom) ruleEval {
+func evalGitLocal(atom ast.Atom, effectiveCwd string, pol *config.Policy, hasSecretTaint bool) ruleEval {
 	if len(atom.Args) == 0 {
 		return ruleEval{outcome: "allow", rule: "rules.git_bare", risk: "low", hostContext: "local"}
 	}
@@ -590,7 +614,7 @@ func evalGitLocal(atom ast.Atom) ruleEval {
 		return ruleEval{outcome: "ambiguous", rule: "rules.git_clean_force", risk: "high", hostContext: "local", reason: "git clean -f permanently removes untracked files"}
 	}
 	if sub == "push" {
-		return ruleEval{outcome: "ambiguous", rule: "rules.git_push", risk: "medium", hostContext: "local", reason: "git push modifies remote repository"}
+		return evalGitPushLocal(atom.Args, effectiveCwd, pol, hasSecretTaint)
 	}
 	if sub == "branch" && strings.Contains(rest, "-d") {
 		return ruleEval{outcome: "ambiguous", rule: "rules.git_branch_delete", risk: "medium", hostContext: "local"}
@@ -601,7 +625,62 @@ func evalGitLocal(atom ast.Atom) ruleEval {
 	return ruleEval{outcome: "ambiguous", rule: "rules.git_other", risk: "medium", hostContext: "local"}
 }
 
-func evalLocalFSMutation(atom ast.Atom, in protocol.HookInput, pol *config.Policy) ruleEval {
+func evalGitPushLocal(args []string, effectiveCwd string, pol *config.Policy, hasSecretTaint bool) ruleEval {
+	info := parseGitPush(args, effectiveCwd)
+	if hasSecretTaint {
+		return ruleEval{
+			outcome:     "ambiguous",
+			rule:        "rules.git_push_tainted",
+			risk:        "high",
+			hostContext: "local",
+			reason:      "Session read secrets earlier; git push requires exfiltration check",
+		}
+	}
+	if info.force || info.deleteRef {
+		return ruleEval{
+			outcome:     "ambiguous",
+			rule:        "rules.git_push_force",
+			risk:        "high",
+			hostContext: "local",
+			reason:      "Force-pushing or deleting a remote branch requires intent verification",
+		}
+	}
+	if info.broad || info.branchUnknown {
+		return ruleEval{
+			outcome:     "ambiguous",
+			rule:        "rules.git_push",
+			risk:        "medium",
+			hostContext: "local",
+			reason:      "git push target branch could not be confirmed as a non-protected branch",
+		}
+	}
+	if prot := matchedProtectedBranches(info, pol); len(prot) > 0 {
+		if isAutoPushMainRepo(info.repoDir, pol) {
+			return ruleEval{
+				outcome:     "allow",
+				rule:        "rules.git_push_auto_main",
+				risk:        "low",
+				hostContext: "local",
+			}
+		}
+		return ruleEval{
+			outcome:     "ambiguous",
+			rule:        "rules.git_push_protected",
+			risk:        "medium",
+			hostContext: "local",
+			reason:      fmt.Sprintf("git push targets protected branch (%s)", strings.Join(prot, ", ")),
+		}
+	}
+	// Non-force, non-delete push to a feature/PR branch (not protected, not secret-tainted).
+	return ruleEval{
+		outcome:     "allow",
+		rule:        "rules.git_push_feature_branch",
+		risk:        "low",
+		hostContext: "local",
+	}
+}
+
+func evalLocalFSMutation(atom ast.Atom, in protocol.HookInput, effectiveCwd string, pol *config.Policy) ruleEval {
 	var paths []string
 	for _, a := range atom.Args {
 		if strings.HasPrefix(a, "-") {
@@ -621,7 +700,7 @@ func evalLocalFSMutation(atom ast.Atom, in protocol.HookInput, pol *config.Polic
 		}
 	}
 	for _, p := range paths {
-		z, norm := pathzone.Classify(p, in.Cwd, in.WorkspacePaths, pol)
+		z, norm := pathzone.Classify(p, effectiveCwd, in.WorkspacePaths, pol)
 		if z != pathzone.ZoneWorkspace && z != pathzone.ZoneTemp && z != pathzone.ZoneTrustedRW && z != pathzone.ZoneOtherGitRepo {
 			return ruleEval{
 				outcome:     "ambiguous",
@@ -668,6 +747,46 @@ func isDangerousDevSubcmd(atom ast.Atom) bool {
 		return false
 	}
 	return false
+}
+
+func checkInlinePythonLint(atom ast.Atom) (ruleEval, bool) {
+	if atom.InlineScript == nil {
+		return ruleEval{}, false
+	}
+	switch atom.Binary {
+	case "python", "python3", "py":
+	default:
+		return ruleEval{}, false
+	}
+	code := atom.InlineScript.Code
+	nonEmpty := 0
+	for _, ln := range strings.Split(strings.ReplaceAll(code, "\r\n", "\n"), "\n") {
+		if strings.TrimSpace(ln) != "" {
+			nonEmpty++
+		}
+	}
+	if atom.HostContext != "local" {
+		if nonEmpty > 3 || len(code) > 240 {
+			return ruleEval{
+				outcome:     "deny",
+				rule:        "lint.inline_python_remote",
+				risk:        "low",
+				hostContext: atom.HostContext,
+				reason:      fmt.Sprintf("Blocked long/multi-line remote inline `python -c` (%d lines, %d chars) over SSH (breaks PowerShell/SSH quoting). Write a .py file and run it remotely instead of passing multi-line inline code over SSH.", nonEmpty, len(code)),
+			}, true
+		}
+		return ruleEval{}, false
+	}
+	if nonEmpty > 5 || (len(code) > 400 && (strings.Contains(code, "\n") || strings.Count(code, ";") >= 4)) {
+		return ruleEval{
+			outcome:     "deny",
+			rule:        "lint.inline_python_multiline",
+			risk:        "low",
+			hostContext: "local",
+			reason:      fmt.Sprintf("Blocked long/multi-line inline `python -c` (%d lines, %d chars) because Windows PowerShell 5.1 mangles quotes. Write a .py file and run `python <file.py>` instead.", nonEmpty, len(code)),
+		}, true
+	}
+	return ruleEval{}, false
 }
 
 func isInterpreterBinName(bin string) bool {

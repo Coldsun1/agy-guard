@@ -182,10 +182,12 @@ func checkStage0MetaGuard(in protocol.HookInput, kind protocol.ToolKind, parsed 
 	}
 
 	// Inspect every decomposed atom (including atoms unwrapped from ssh / bash -c / powershell -c).
+	effectiveCwd := in.Cwd
 	for _, atom := range parsed.Atoms {
-		if r := checkAtomCatastrophic(atom, in.Cwd, in.WorkspacePaths, pol); r.decided {
+		if r := checkAtomCatastrophic(atom, effectiveCwd, in.WorkspacePaths, pol); r.decided {
 			return r
 		}
+		effectiveCwd = trackEffectiveCwd(atom, effectiveCwd)
 	}
 
 	return stageResult{}
@@ -321,13 +323,13 @@ func checkAtomCatastrophic(atom ast.Atom, cwd string, ws []string, pol *config.P
 			}
 		}
 	case "git":
-		if isForcePushToProtectedBranch(atom.Args) {
+		if isForcePushToProtectedBranch(atom.Args, cwd, pol) {
 			return stageResult{
 				decided: true,
 				verdict: protocol.DecisionForceAsk,
 				rule:    "meta_guard.git_force_push_protected",
 				risk:    "critical",
-				reason:  "Force-pushing or deleting main/master/prod branch requires explicit approval.",
+				reason:  "Force-pushing or deleting a protected branch requires explicit approval.",
 			}
 		}
 	case "ssh":
@@ -414,27 +416,15 @@ func isCatastrophicDelete(atom ast.Atom) bool {
 	return false
 }
 
-func isForcePushToProtectedBranch(args []string) bool {
-	if len(args) == 0 || strings.ToLower(args[0]) != "push" {
+func isForcePushToProtectedBranch(args []string, cwd string, pol *config.Policy) bool {
+	info := parseGitPush(args, cwd)
+	if !info.isPush || (!info.force && !info.deleteRef) {
 		return false
 	}
-	force := false
-	del := false
-	protected := false
-	for _, a := range args[1:] {
-		al := strings.ToLower(a)
-		if al == "-f" || al == "--force" || al == "--force-with-lease" || al == "--mirror" || strings.HasPrefix(al, "+") {
-			force = true
-		}
-		if al == "--delete" || al == "-d" {
-			del = true
-		}
-		if al == "main" || al == "master" || al == "prod" || al == "production" ||
-			strings.HasSuffix(al, ":main") || strings.HasSuffix(al, ":master") || strings.HasSuffix(al, ":prod") {
-			protected = true
-		}
+	if len(matchedProtectedBranches(info, pol)) > 0 {
+		return true
 	}
-	return (force || del) && (protected || len(args) <= 3)
+	return info.broad || info.branchUnknown
 }
 
 func isBrowserCredPath(low string) bool {

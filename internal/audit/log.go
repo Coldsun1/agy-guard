@@ -35,14 +35,18 @@ type Entry struct {
 	RawArgKeys     []string `json:"raw_arg_keys,omitempty"`
 }
 
-// Logger appends JSONL records safely across concurrent requests.
+// DefaultMaxAuditBytes caps audit.jsonl before rotating to audit.jsonl.1.
+const DefaultMaxAuditBytes int64 = 10 * 1024 * 1024 // 10 MB
+
+// Logger appends JSONL records safely across concurrent requests and rotates once full.
 type Logger struct {
-	mu   sync.Mutex
-	path string
+	mu       sync.Mutex
+	path     string
+	maxBytes int64
 }
 
 func NewLogger(path string) *Logger {
-	return &Logger{path: path}
+	return &Logger{path: path, maxBytes: DefaultMaxAuditBytes}
 }
 
 func (l *Logger) Path() string { return l.path }
@@ -61,6 +65,13 @@ func (l *Logger) Log(e Entry) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	_ = os.MkdirAll(filepath.Dir(l.path), 0o700)
+	if l.maxBytes > 0 {
+		if st, err := os.Stat(l.path); err == nil && st.Size() >= l.maxBytes {
+			backup := l.path + ".1"
+			_ = os.Remove(backup)
+			_ = os.Rename(l.path, backup)
+		}
+	}
 	f, err := os.OpenFile(l.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return

@@ -458,7 +458,14 @@ func runTail(args []string) {
 	for {
 		time.Sleep(400 * time.Millisecond)
 		st, err := os.Stat(p)
-		if err != nil || st.Size() <= lastSize {
+		if err != nil {
+			continue
+		}
+		if st.Size() < lastSize {
+			// audit.jsonl rotated to audit.jsonl.1; resume from start of new file.
+			lastSize = 0
+		}
+		if st.Size() <= lastSize {
 			continue
 		}
 		f, err := os.Open(p)

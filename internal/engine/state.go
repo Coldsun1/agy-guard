@@ -152,8 +152,10 @@ func (s *StateStore) RecordPreDecision(convID, toolCallID, toolName, summary, ru
 	case protocol.DecisionAllow:
 		st.ConsecutiveBlocks = 0
 	case protocol.DecisionDeny, protocol.DecisionForceAsk, protocol.DecisionAsk:
-		st.ConsecutiveBlocks++
-		st.TotalBlocks++
+		if !strings.HasPrefix(rule, "lint.") {
+			st.ConsecutiveBlocks++
+			st.TotalBlocks++
+		}
 	}
 
 	if (effectiveDecision == protocol.DecisionForceAsk || effectiveDecision == protocol.DecisionAsk) && toolCallID != "" {

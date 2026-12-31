@@ -103,9 +103,11 @@ type Policy struct {
 	AllowGitRepoEdit bool                     `yaml:"allow_other_git_repo_writes"`
 	TrustedDirs      []TrustedDir             `yaml:"trusted_dirs"`
 	SSHHosts         map[string]SSHHostPolicy `yaml:"ssh_hosts"`
-	ProtectedPaths   []string                 `yaml:"protected_paths"`
-	DenyWritePaths   []DenyWritePath          `yaml:"deny_write_paths,omitempty"`
-	SafeCommands     []string                 `yaml:"safe_commands"`
+	ProtectedPaths    []string                 `yaml:"protected_paths"`
+	DenyWritePaths    []DenyWritePath          `yaml:"deny_write_paths,omitempty"`
+	ProtectedBranches []string                 `yaml:"protected_branches,omitempty"`
+	GitAutoPushMain   []string                 `yaml:"git_auto_push_main,omitempty"`
+	SafeCommands      []string                 `yaml:"safe_commands"`
 	HardDenyPatterns []string                 `yaml:"hard_deny_patterns"`
 	ForceAskPatterns []string                 `yaml:"force_ask_patterns"`
 	Classifier       ClassifierConfig         `yaml:"classifier"`
@@ -162,6 +164,13 @@ func DefaultPolicy() *Policy {
 			filepath.Join(home, ".codex", "auth.json"),
 		},
 		DenyWritePaths: []DenyWritePath{},
+		ProtectedBranches: []string{
+			"main",
+			"master",
+			"prod",
+			"production",
+		},
+		GitAutoPushMain: []string{},
 		SafeCommands: []string{
 			"rg",
 			"fd",
@@ -265,7 +274,18 @@ func LoadPolicy(path string) (*Policy, error) {
 	if raw.SessionGrants.MaxGrantsPerSession <= 0 {
 		raw.SessionGrants.MaxGrantsPerSession = 32
 	}
+	if len(raw.ProtectedBranches) == 0 {
+		raw.ProtectedBranches = append([]string(nil), p.ProtectedBranches...)
+	}
 	return &raw, nil
+}
+
+// EffectiveProtectedBranches returns configured protected branch patterns (or built-in defaults).
+func (p *Policy) EffectiveProtectedBranches() []string {
+	if p != nil && len(p.ProtectedBranches) > 0 {
+		return p.ProtectedBranches
+	}
+	return []string{"main", "master", "prod", "production"}
 }
 
 // SavePolicy writes policy atomically to path.
