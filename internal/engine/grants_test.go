@@ -727,3 +727,91 @@ func TestDotNetFileWriteTrustedExternalAndProtectedBoundaries(t *testing.T) {
 		t.Fatalf("expected follow-up external WriteAllText to fast-allow via dir_write session grant, got dec=%s stage=%s rule=%s calls=%d", rExt2.Output.Decision, rExt2.Stage, rExt2.Rule, cls.calls)
 	}
 }
+
+func TestRecentUserApprovalsPassedToStage4AcrossParentAndSubagents(t *testing.T) {
+	base := isolateTempDir(t)
+	cls := &stubClassifier{verdict: classifier.Verdict{Verdict: "ask", Risk: "medium", Category: "review", Reason: "ask", Model: "stub"}}
+	fx := newTestFixture(t, cls)
+	defer fx.cleanup()
+
+	curTime := time.Date(2026, 12, 30, 18, 0, 0, 0, time.UTC)
+	fx.eng.State.nowFunc = func() time.Time { return curTime }
+
+	brainDir := filepath.Join(base, "brain-approvals")
+	parentID := "11111111-aaaa-bbbb-cccc-000000000001"
+	subAID := "22222222-aaaa-bbbb-cccc-000000000002"
+	subBID := "33333333-aaaa-bbbb-cccc-000000000003"
+	otherID := "99999999-aaaa-bbbb-cccc-000000000009"
+
+	writeTranscript := func(id, firstLine string) string {
+		logs := filepath.Join(brainDir, id, ".system_generated", "logs")
+		if err := os.MkdirAll(logs, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		p := filepath.Join(logs, "transcript.jsonl")
+		if err := os.WriteFile(p, []byte(firstLine+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	parentT := writeTranscript(parentID, `{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>\nSet up compute node\n</USER_REQUEST>"}`)
+	subAT := writeTranscript(subAID, `{"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-30T00:00:00Z sender=`+parentID+` priority=MESSAGE_PRIORITY_HIGH content=Probe node\n</SYSTEM_MESSAGE>"}`)
+	subBT := writeTranscript(subBID, `{"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-30T00:00:00Z sender=`+parentID+` priority=MESSAGE_PRIORITY_HIGH content=Configure node\n</SYSTEM_MESSAGE>"}`)
+	otherT := writeTranscript(otherID, `{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>\nSeparate chat\n</USER_REQUEST>"}`)
+
+	// 1. One-shot command that does NOT mint a SessionGrant (unrecognized .NET call):
+	//    User approves it in Subagent A -> recorded in RecentApprovals on parent root.
+	inOneShot := protocol.HookInput{
+		ConversationID: subAID, TranscriptPath: subAT, WorkspacePaths: []string{fx.wsDir}, Cwd: fx.wsDir,
+		ToolCall: protocol.ToolCall{ID: "os-1", Name: "run_command", Args: map[string]interface{}{"CommandLine": `[System.Net.Dns]::GetHostAddresses("198.51.100.42")`}},
+	}
+	if r := fx.eng.EvaluatePreToolUse(context.Background(), inOneShot); r.Output.Decision != protocol.DecisionForceAsk {
+		t.Fatalf("expected one-shot .NET probe to ask, got %s", r.Output.Decision)
+	}
+	fx.eng.ObservePostToolUse(inOneShot)
+	if cnt := fx.eng.State.ActiveGrantCount(fx.eng.Watcher.Get().SessionGrants); cnt != 0 {
+		t.Fatalf("one-shot .NET call should not mint a deterministic grant, got count=%d", cnt)
+	}
+
+	// 2. Stage 0 meta_guard approval (hooks.json) MUST NOT be recorded in RecentApprovals.
+	home, _ := os.UserHomeDir()
+	inMeta := protocol.HookInput{
+		ConversationID: parentID, TranscriptPath: parentT, WorkspacePaths: []string{fx.wsDir}, Cwd: fx.wsDir,
+		ToolCall: protocol.ToolCall{ID: "m-0", Name: "write_file", Args: map[string]interface{}{"Path": filepath.Join(home, ".gemini", "config", "hooks.json"), "Content": "{}"}},
+	}
+	fx.eng.EvaluatePreToolUse(context.Background(), inMeta)
+	fx.eng.ObservePostToolUse(inMeta)
+
+	// 3. Sibling Subagent B hitting Stage 4 sees Subagent A's one-shot approval in RecentApprovals & rendered prompt,
+	//    and does NOT see hooks.json, AND shares the root ConversationID for warm classifier thread reuse!
+	inSubB := protocol.HookInput{
+		ConversationID: subBID, TranscriptPath: subBT, WorkspacePaths: []string{fx.wsDir}, Cwd: fx.wsDir,
+		ToolCall: protocol.ToolCall{ID: "sb-1", Name: "run_command", Args: map[string]interface{}{"CommandLine": `ssh mystery-node "hostname"`}},
+	}
+	fx.eng.EvaluatePreToolUse(context.Background(), inSubB)
+	if cls.lastReq.ConversationID != parentID {
+		t.Fatalf("expected Stage 4 request to key warm thread on root parentID %s, got %s", parentID, cls.lastReq.ConversationID)
+	}
+	if len(cls.lastReq.RecentApprovals) != 1 || !strings.Contains(cls.lastReq.RecentApprovals[0], "198.51.100.42") {
+		t.Fatalf("expected Subagent B to see Subagent A one-shot approval (and not hooks.json), got %+v", cls.lastReq.RecentApprovals)
+	}
+	rendered := classifier.BuildUserPrompt(cls.lastReq)
+	if !strings.Contains(rendered, "## Earlier Prompts Explicitly Approved by User in This Session") || !strings.Contains(rendered, "198.51.100.42") {
+		t.Fatalf("expected rendered Stage 4 prompt to include Earlier Prompts section, got:\n%s", rendered)
+	}
+
+	// 4. Separate top-level chat MUST NOT see RecentApprovals from parentID.
+	fx.eng.EvaluatePreToolUse(context.Background(), protocol.HookInput{
+		ConversationID: otherID, TranscriptPath: otherT, WorkspacePaths: []string{fx.wsDir}, Cwd: fx.wsDir,
+		ToolCall: protocol.ToolCall{ID: "oth-1", Name: "run_command", Args: map[string]interface{}{"CommandLine": `ssh mystery-node "hostname"`}},
+	})
+	if len(cls.lastReq.RecentApprovals) != 0 {
+		t.Fatalf("separate chat must not see another chat's RecentApprovals, got %+v", cls.lastReq.RecentApprovals)
+	}
+
+	// 5. TTL expiration clears stale RecentApprovals.
+	curTime = curTime.Add(245 * time.Minute)
+	if got := fx.eng.State.RecentApprovalDescriptions(parentID, fx.eng.Watcher.Get().SessionGrants); len(got) != 0 {
+		t.Fatalf("expected RecentApprovals to expire after TTL, got %+v", got)
+	}
+}

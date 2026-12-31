@@ -50,7 +50,18 @@ type PendingPrompt struct {
 	CreatedAt      time.Time
 }
 
-// SessionState holds per-conversation taint flags, circuit-breaker counters, and session grants.
+// UserApproval records an action the user personally approved (force_ask -> PostToolUse),
+// even when it did not mint a deterministic SessionGrant, so Stage 4 has full continuity
+// across a parent chat and all its subagents without exposing untrusted tool outputs.
+type UserApproval struct {
+	ToolName   string    `json:"tool_name"`
+	Summary    string    `json:"summary"`
+	Rule       string    `json:"rule"`
+	ApprovedAt time.Time `json:"approved_at"`
+}
+
+// SessionState holds per-conversation taint flags, circuit-breaker counters, session grants,
+// and recent human-confirmed approvals.
 type SessionState struct {
 	ConversationID    string
 	ReadSecrets       bool
@@ -60,6 +71,7 @@ type SessionState struct {
 	TotalBlocks       int
 	PendingPrompts    map[string]PendingPrompt
 	Grants            []SessionGrant
+	RecentApprovals   []UserApproval
 	LastSeen          time.Time
 }
 
@@ -266,15 +278,41 @@ func (s *StateStore) ObservePostTool(convID, toolCallID string, cfg config.Sessi
 	}
 	delete(st.PendingPrompts, toolCallID)
 
+	scopeID := p.GrantScopeID
+	if scopeID == "" {
+		scopeID = convID
+	}
+	grantSt := s.getLocked(scopeID)
+	now := s.now()
+
+	// Always record non-Stage-0 human approvals on the conversation tree root so Stage 4 sees
+	// earlier one-shot approvals too (strictly prompt-injection-safe: only user-clicked prompts).
+	if !strings.HasPrefix(p.Rule, "meta_guard.") && !strings.HasPrefix(p.Rule, "hard_deny.") {
+		s.pruneExpiredApprovalsLocked(grantSt, cfg.TTLMinutes)
+		entry := UserApproval{
+			ToolName:   p.ToolName,
+			Summary:    p.Summary,
+			Rule:       p.Rule,
+			ApprovedAt: now,
+		}
+		// Deduplicate identical summaries by refreshing timestamp at the tail.
+		filtered := grantSt.RecentApprovals[:0]
+		for _, existing := range grantSt.RecentApprovals {
+			if existing.ToolName == entry.ToolName && existing.Summary == entry.Summary {
+				continue
+			}
+			filtered = append(filtered, existing)
+		}
+		grantSt.RecentApprovals = append(filtered, entry)
+		const maxRecentApprovals = 10
+		if len(grantSt.RecentApprovals) > maxRecentApprovals {
+			grantSt.RecentApprovals = grantSt.RecentApprovals[len(grantSt.RecentApprovals)-maxRecentApprovals:]
+		}
+	}
+
 	var minted *SessionGrant
 	if cfg.Enabled && p.GrantCandidate != nil {
-		scopeID := p.GrantScopeID
-		if scopeID == "" {
-			scopeID = convID
-		}
-		grantSt := s.getLocked(scopeID)
 		s.pruneExpiredGrantsLocked(grantSt, cfg.TTLMinutes)
-		now := s.now()
 		cand := *p.GrantCandidate
 		cand.LastUsed = now
 
@@ -372,6 +410,34 @@ func (s *StateStore) ActiveGrantDescriptions(convID string, cfg config.SessionGr
 	return out
 }
 
+// RecentApprovalDescriptions returns compact summaries of earlier prompts the user
+// explicitly approved in this conversation tree (parent + subagents) for Stage 4 continuity.
+func (s *StateStore) RecentApprovalDescriptions(scopeID string, cfg config.SessionGrantsConfig) []string {
+	if scopeID == "" {
+		scopeID = "_default"
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st, ok := s.sessions[scopeID]
+	if !ok {
+		return nil
+	}
+	s.pruneExpiredApprovalsLocked(st, cfg.TTLMinutes)
+	if len(st.RecentApprovals) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(st.RecentApprovals))
+	for _, a := range st.RecentApprovals {
+		sum := strings.ReplaceAll(strings.ReplaceAll(a.Summary, "\r", " "), "\n", " ")
+		if a.ToolName != "" && !strings.HasPrefix(sum, a.ToolName+"(") {
+			out = append(out, a.ToolName+": "+sum)
+		} else {
+			out = append(out, sum)
+		}
+	}
+	return out
+}
+
 // ListAllGrants returns active grants across all conversations for `agy-guard grants`.
 func (s *StateStore) ListAllGrants(cfg config.SessionGrantsConfig) []ConversationGrants {
 	s.mu.Lock()
@@ -407,7 +473,8 @@ func (s *StateStore) ActiveGrantCount(cfg config.SessionGrantsConfig) int {
 	return total
 }
 
-// ClearGrants revokes active session grants for one conversation, or all conversations if convID is empty.
+// ClearGrants revokes active session grants and recent approval memory for one conversation,
+// or all conversations if convID is empty.
 func (s *StateStore) ClearGrants(convID string) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -418,14 +485,33 @@ func (s *StateStore) ClearGrants(convID string) int {
 		}
 		n := len(st.Grants)
 		st.Grants = nil
+		st.RecentApprovals = nil
 		return n
 	}
 	total := 0
 	for _, st := range s.sessions {
 		total += len(st.Grants)
 		st.Grants = nil
+		st.RecentApprovals = nil
 	}
 	return total
+}
+
+func (s *StateStore) pruneExpiredApprovalsLocked(st *SessionState, ttlMinutes int) {
+	if len(st.RecentApprovals) == 0 {
+		return
+	}
+	if ttlMinutes <= 0 {
+		ttlMinutes = 240
+	}
+	cutoff := s.now().Add(-time.Duration(ttlMinutes) * time.Minute)
+	kept := st.RecentApprovals[:0]
+	for _, a := range st.RecentApprovals {
+		if a.ApprovedAt.After(cutoff) {
+			kept = append(kept, a)
+		}
+	}
+	st.RecentApprovals = kept
 }
 
 func (s *StateStore) pruneExpiredGrantsLocked(st *SessionState, ttlMinutes int) {
