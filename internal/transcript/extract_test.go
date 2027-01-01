@@ -111,3 +111,49 @@ func TestExtractSubagentInheritsParentUserExplicit(t *testing.T) {
 		}
 	}
 }
+
+func TestExtractSubagentWithEmptyStep0StubInheritsParentAndRootID(t *testing.T) {
+	brainDir := t.TempDir()
+	parentID := "63154bdb-1815-4398-bf6a-998e93afffda"
+	childID := "c85200ac-943e-4002-9713-0c14f8c58de1"
+
+	parentLogs := filepath.Join(brainDir, parentID, ".system_generated", "logs")
+	childLogs := filepath.Join(brainDir, childID, ".system_generated", "logs")
+	if err := os.MkdirAll(parentLogs, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(childLogs, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	parentLines := []string{
+		`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>\nLook up public posts about low-RAM browsers\n</USER_REQUEST>"}`,
+	}
+	if err := os.WriteFile(filepath.Join(parentLogs, "transcript.jsonl"), []byte(strings.Join(parentLines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	childLines := []string{
+		`{"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE"}`,
+		`{"step_index":1,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=2027-01-01T02:48:59Z sender=` + parentID + ` priority=MESSAGE_PRIORITY_HIGH content=Strictly READ-ONLY lookup on public posts.\n</SYSTEM_MESSAGE>"}`,
+		`{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","tool_calls":[{"name":"mcp_chrome_devtools_list_pages","args":{}}]}`,
+	}
+	childPath := filepath.Join(childLogs, "transcript.jsonl")
+	if err := os.WriteFile(childPath, []byte(strings.Join(childLines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if gotRoot := ResolveRootConversationID(childID, childPath); gotRoot != parentID {
+		t.Fatalf("expected ResolveRootConversationID=%s with empty step 0 stub, got %s", parentID, gotRoot)
+	}
+	ctx := Extract(childPath, "", 6, 12)
+	if len(ctx.UserMessages) != 2 {
+		t.Fatalf("expected 2 inherited messages (parent + brief), got %d: %+v", len(ctx.UserMessages), ctx.UserMessages)
+	}
+	if ctx.UserMessages[0] != "Look up public posts about low-RAM browsers" {
+		t.Fatalf("unexpected parent message: %q", ctx.UserMessages[0])
+	}
+	if !strings.Contains(ctx.UserMessages[1], "Strictly READ-ONLY lookup") {
+		t.Fatalf("expected subagent brief from step 1, got %q", ctx.UserMessages[1])
+	}
+}

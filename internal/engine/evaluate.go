@@ -343,12 +343,25 @@ func summarizeToolCall(tc protocol.ToolCall, kind protocol.ToolKind) string {
 	case protocol.ToolMCP:
 		srv := tc.ArgString("ServerName", "serverName")
 		tool := tc.ArgString("ToolName", "toolName")
-		b, _ := json.Marshal(tc.Args["Arguments"])
-		argStr := string(b)
+		var argPayload interface{}
+		if v, ok := tc.Args["Arguments"]; ok && v != nil {
+			argPayload = v
+		} else if len(tc.Args) > 0 {
+			argPayload = tc.Args
+		}
+		argStr := "{}"
+		if argPayload != nil {
+			if b, err := json.Marshal(argPayload); err == nil {
+				argStr = string(b)
+			}
+		}
 		if len(argStr) > 180 {
 			argStr = argStr[:180] + "..."
 		}
-		return fmt.Sprintf("%s(%s.%s %s)", tc.Name, srv, tool, argStr)
+		if srv != "" || tool != "" {
+			return fmt.Sprintf("%s(%s.%s %s)", tc.Name, srv, tool, argStr)
+		}
+		return fmt.Sprintf("%s(%s)", tc.Name, argStr)
 	default:
 		if len(tc.Args) == 0 {
 			return tc.Name
@@ -374,12 +387,25 @@ func summarizeForApprovalMemory(tc protocol.ToolCall, kind protocol.ToolKind, fa
 	case protocol.ToolMCP:
 		srv := tc.ArgString("ServerName", "serverName")
 		tool := tc.ArgString("ToolName", "toolName")
-		b, _ := json.Marshal(tc.Args["Arguments"])
-		argStr := string(b)
+		var argPayload interface{}
+		if v, ok := tc.Args["Arguments"]; ok && v != nil {
+			argPayload = v
+		} else if len(tc.Args) > 0 {
+			argPayload = tc.Args
+		}
+		argStr := "{}"
+		if argPayload != nil {
+			if b, err := json.Marshal(argPayload); err == nil {
+				argStr = string(b)
+			}
+		}
 		if len(argStr) > maxApprovalLen {
 			argStr = argStr[:maxApprovalLen] + "..."
 		}
-		return fmt.Sprintf("%s(%s.%s %s)", tc.Name, srv, tool, argStr)
+		if srv != "" || tool != "" {
+			return fmt.Sprintf("%s(%s.%s %s)", tc.Name, srv, tool, argStr)
+		}
+		return fmt.Sprintf("%s(%s)", tc.Name, argStr)
 	default:
 		return fallback
 	}
@@ -441,11 +467,7 @@ func extractToolArgsPreview(tc protocol.ToolCall, kind protocol.ToolKind) string
 	if err != nil {
 		return ""
 	}
-	s := string(b)
-	if len(s) <= 180 {
-		return ""
-	}
-	return clipHeadTail(s, 12000, 4000)
+	return clipHeadTail(string(b), 12000, 4000)
 }
 
 func hostTierOf(pol *config.Policy, host string) string {

@@ -174,6 +174,12 @@ func (s *StateStore) ObserveTaint(in protocol.HookInput, kind protocol.ToolKind,
 	switch kind {
 	case protocol.ToolBrowser, protocol.ToolNetworkRead:
 		st.UntrustedWeb = true
+	case protocol.ToolMCP:
+		srv := strings.ToLower(in.ToolCall.ArgString("ServerName", "serverName"))
+		name := strings.ToLower(in.ToolCall.Name)
+		if strings.Contains(srv, "chrome_devtools") || strings.Contains(name, "chrome_devtools") || strings.Contains(name, "browser") {
+			st.UntrustedWeb = true
+		}
 	case protocol.ToolSearch:
 		if strings.EqualFold(in.ToolCall.Name, "search_web") {
 			st.UntrustedWeb = true

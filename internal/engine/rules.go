@@ -108,7 +108,7 @@ func evaluateStage2Rules(in protocol.HookInput, kind protocol.ToolKind, parsed *
 		// Interactive stdin (`send_input` / `send_command_input`) still goes to Stage 4 with full args.
 		return ruleEval{outcome: "ambiguous", rule: "rules.shell_input_review", risk: "medium", reason: "Interactive shell input needs context check"}
 	case protocol.ToolMCP:
-		return evalMCPTool(in.ToolCall)
+		return evalMCPTool(in.ToolCall, hasSecretTaint)
 	case protocol.ToolFileRead, protocol.ToolFileWrite, protocol.ToolFileEdit:
 		return evalFileTool(in, kind, pol)
 	case protocol.ToolShellExec:
@@ -118,13 +118,44 @@ func evaluateStage2Rules(in protocol.HookInput, kind protocol.ToolKind, parsed *
 	}
 }
 
-func evalMCPTool(tc protocol.ToolCall) ruleEval {
-	name := strings.ToLower(tc.ArgString("ToolName", "toolName", "name"))
+func evalMCPTool(tc protocol.ToolCall, hasSecretTaint bool) ruleEval {
+	srv := strings.ToLower(strings.TrimSpace(tc.ArgString("ServerName", "serverName")))
+	name := strings.ToLower(strings.TrimSpace(tc.ArgString("ToolName", "toolName", "name")))
 	if name == "" {
-		name = strings.ToLower(tc.Name)
+		name = strings.ToLower(strings.TrimSpace(tc.Name))
 	}
-	for _, kw := range []string{"read", "get", "list", "search", "find", "discover", "query", "status", "describe", "inspect", "view", "fetch"} {
-		if strings.Contains(name, kw) && !strings.Contains(name, "delete") && !strings.Contains(name, "write") && !strings.Contains(name, "update") && !strings.Contains(name, "create") {
+
+	// Chrome DevTools MCP: read-only browser inspection & public navigation/tab switching fast-allow
+	// (matching webview_browser / search_web / read_url_content); navigation escalates if read_secrets tainted,
+	// while interactive/mutating page actions (click, fill, type, upload, evaluate_script) route to Stage 4.
+	if strings.Contains(srv, "chrome_devtools") || strings.HasPrefix(name, "mcp_chrome_devtools_") {
+		action := strings.TrimPrefix(name, "mcp_chrome_devtools_")
+		switch action {
+		case "list_pages", "select_page", "close_page", "take_snapshot", "take_screenshot",
+			"wait_for", "resize_page", "list_console_messages", "get_console_message",
+			"list_network_requests", "get_network_request",
+			"performance_start_trace", "performance_stop_trace", "performance_analyze_insight":
+			return ruleEval{outcome: "allow", rule: "rules.mcp_browser_readonly", risk: "low"}
+		case "navigate_page", "new_page":
+			if hasSecretTaint {
+				return ruleEval{
+					outcome: "ambiguous",
+					rule:    "rules.mcp_browser_navigate_tainted",
+					risk:    "high",
+					reason:  "Session read secrets earlier; browser navigation requires exfiltration check",
+				}
+			}
+			return ruleEval{outcome: "allow", rule: "rules.mcp_browser_navigate", risk: "low"}
+		}
+	}
+
+	for _, kw := range []string{"read", "get", "list", "search", "find", "discover", "query", "status", "describe", "inspect", "view", "fetch", "snapshot", "screenshot"} {
+		if strings.Contains(name, kw) &&
+			!strings.Contains(name, "delete") && !strings.Contains(name, "write") &&
+			!strings.Contains(name, "update") && !strings.Contains(name, "create") &&
+			!strings.Contains(name, "post") && !strings.Contains(name, "send") &&
+			!strings.Contains(name, "submit") && !strings.Contains(name, "click") &&
+			!strings.Contains(name, "fill") && !strings.Contains(name, "upload") {
 			return ruleEval{outcome: "allow", rule: "rules.mcp_readonly", risk: "low"}
 		}
 	}

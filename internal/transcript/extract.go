@@ -90,8 +90,12 @@ func extractRecursive(transcriptPath, fallbackLastUserInput string, maxUserTurns
 						}
 						continue
 					}
-					// Subagent step 0 carries the parent sender UUID and the delegated task brief.
-					if step.StepIndex == 0 && step.Source == "SYSTEM" && step.Type == "SYSTEM_MESSAGE" {
+					// Subagent initial SYSTEM_MESSAGE (step 0 or step 1 after an empty step 0 stub)
+					// carries the parent sender UUID and the delegated task brief.
+					// Only trust early SYSTEM_MESSAGE steps before any USER_EXPLICIT or PLANNER_RESPONSE
+					// so untrusted tool outputs can never forge a parent link or brief.
+					if parentUUID == "" && len(ctx.UserMessages) == 0 && len(ctx.PriorToolCalls) == 0 &&
+						step.StepIndex <= 3 && step.Source == "SYSTEM" && step.Type == "SYSTEM_MESSAGE" && step.Content != "" {
 						if m := subagentSenderRe.FindStringSubmatch(step.Content); len(m) == 2 {
 							parentUUID = m[1]
 						}
@@ -176,7 +180,7 @@ func ResolveRootConversationID(conversationID, transcriptPath string) string {
 	visited := map[string]bool{curPath: true}
 
 	for hop := 0; hop < 4; hop++ {
-		parentUUID := readStep0SenderUUID(curPath)
+		parentUUID := readInitialSenderUUID(curPath)
 		if parentUUID == "" {
 			return curID
 		}
@@ -192,7 +196,7 @@ func ResolveRootConversationID(conversationID, transcriptPath string) string {
 	return curID
 }
 
-func readStep0SenderUUID(transcriptPath string) string {
+func readInitialSenderUUID(transcriptPath string) string {
 	f, err := os.Open(transcriptPath)
 	if err != nil {
 		return ""
@@ -209,12 +213,17 @@ func readStep0SenderUUID(transcriptPath string) string {
 		if err := json.Unmarshal(line, &step); err != nil {
 			return ""
 		}
-		if step.StepIndex == 0 && step.Source == "SYSTEM" && step.Type == "SYSTEM_MESSAGE" {
-			if m := subagentSenderRe.FindStringSubmatch(step.Content); len(m) == 2 {
-				return m[1]
-			}
+		// Only inspect the initial SYSTEM_MESSAGE preamble (step 0..3, e.g. empty step 0 + step 1 delegation);
+		// stop immediately on any USER_EXPLICIT, MODEL/PLANNER_RESPONSE, or later step.
+		if step.StepIndex > 3 || step.Source != "SYSTEM" || step.Type != "SYSTEM_MESSAGE" {
+			return ""
 		}
-		// Only step 0 carries the subagent delegation header; stop immediately.
+		if step.Content == "" {
+			continue
+		}
+		if m := subagentSenderRe.FindStringSubmatch(step.Content); len(m) == 2 {
+			return m[1]
+		}
 		return ""
 	}
 	return ""
